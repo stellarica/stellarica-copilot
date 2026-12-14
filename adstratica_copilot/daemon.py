@@ -1,0 +1,903 @@
+"""Authenticated 127.0.0.1 REST/SSE HTTP daemon for Adstratica Live Audio Copilot."""
+
+from __future__ import annotations
+
+import collections
+import dataclasses
+import json
+import math
+import queue
+import secrets
+import shutil
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlparse
+
+from .audio import (
+    AudioCaptureWorker,
+    PipeWireLinker,
+    extract_pcm_payload,
+    pcm_to_wav_bytes,
+    rms_s16le,
+)
+from .config import (
+    CHANNELS,
+    DEFAULT_APP_PATTERNS,
+    DEFAULT_DAEMON_HOST,
+    DEFAULT_DAEMON_PORT,
+    DEFAULT_VAD_THRESHOLD,
+    DEFAULT_WHISPER_MODEL,
+    DISCORD_NODE_NAME,
+    QUEUE_MAXSIZE,
+    SAMPLE_RATE,
+    is_hallucination,
+    resolve_daemon_host,
+    resolve_daemon_port,
+    resolve_whisper_url,
+)
+from .llm_agy import AgyClient, AgyUpstreamError
+from .profiles import ProfileError, ProfileStore
+from .token_auth import ensure_token, verify_bearer_header
+from .whisper_client import WhisperServerManager, WhisperUpstreamError
+
+MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024
+
+
+class BadRequestError(ValueError):
+    """Raised on malformed HTTP framing, headers, or request parameters."""
+
+
+class _DaemonCapturePrinter:
+    def __init__(self, state: "CopilotDaemonState", sess: "DaemonSession") -> None:
+        self._state = state
+        self._sess = sess
+
+    def print_line(self, msg: str) -> None:
+        if "Error:" in msg:
+            self._state.emit(self._sess, "error", {"message": msg, "statusCode": 502})
+
+
+@dataclasses.dataclass
+class _AudioQueueItem:
+    wav_bytes: bytes
+    rms: float
+    language: str
+    done: threading.Event = dataclasses.field(default_factory=threading.Event)
+    status_code: int = 200
+    payload: dict[str, Any] = dataclasses.field(default_factory=dict)
+
+
+@dataclasses.dataclass
+class DaemonSession:
+    session_id: str
+    profile_id: str
+    language: str = "auto"
+    title: str = ""
+    status: str = "active"
+    audio_source: str = "client_stream"
+    vad_threshold: float = DEFAULT_VAD_THRESHOLD
+    context_text: str = ""
+    transcripts: list[str] = dataclasses.field(default_factory=list)
+    pending_lines: list[str] = dataclasses.field(default_factory=list)
+    notes: list[str] = dataclasses.field(default_factory=list)
+    cues: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    entities: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    subscribers: list[queue.Queue[dict[str, Any] | None]] = dataclasses.field(default_factory=list)
+    agy_client: AgyClient = dataclasses.field(default_factory=AgyClient)
+    audio_deque: collections.deque[_AudioQueueItem] = dataclasses.field(
+        default_factory=lambda: collections.deque(maxlen=QUEUE_MAXSIZE)
+    )
+    audio_cond: threading.Condition = dataclasses.field(default_factory=threading.Condition)
+    worker_started: bool = False
+    capture_stop_event: threading.Event | None = None
+    capture_workers: list[AudioCaptureWorker] = dataclasses.field(default_factory=list)
+    capture_linker: PipeWireLinker | None = None
+    stop_lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+
+
+class CopilotDaemonState:
+    def __init__(
+        self,
+        *,
+        token: str,
+        token_path: Path,
+        whisper_client: WhisperServerManager,
+        profile_store: ProfileStore,
+    ) -> None:
+        self.lock = threading.RLock()
+        self.token = token
+        self.token_path = token_path
+        self.whisper_client = whisper_client
+        self.profile_store = profile_store
+        self.sessions: dict[str, DaemonSession] = {}
+        self.audio_files_written = 0  # Strict invariant: 0 in daemon/streaming mode
+
+    def emit(self, sess: DaemonSession, event_name: str, data: Any) -> None:
+        payload = {"event": event_name, "data": data}
+        with self.lock:
+            subs = list(sess.subscribers)
+        dead: list[queue.Queue[dict[str, Any] | None]] = []
+        for q in subs:
+            try:
+                q.put_nowait(payload)
+            except queue.Full:
+                dead.append(q)
+        if dead:
+            with self.lock:
+                for q in dead:
+                    if q in sess.subscribers:
+                        sess.subscribers.remove(q)
+
+    def ensure_worker(self, sess: DaemonSession) -> None:
+        with self.lock:
+            if sess.worker_started:
+                return
+            sess.worker_started = True
+        t = threading.Thread(target=self._session_audio_worker, args=(sess,), daemon=True)
+        t.start()
+
+    def _session_audio_worker(self, sess: DaemonSession) -> None:
+        while True:
+            with sess.audio_cond:
+                while not sess.audio_deque and sess.status == "active":
+                    sess.audio_cond.wait(timeout=0.5)
+                if not sess.audio_deque and sess.status != "active":
+                    break
+                item = sess.audio_deque.popleft()
+
+            try:
+                transcript_text = self.whisper_client.transcribe_wav(
+                    item.wav_bytes, language=item.language
+                )
+            except WhisperUpstreamError as exc:
+                self.emit(sess, "error", {"message": exc.message, "statusCode": exc.status_code})
+                item.status_code = 502
+                item.payload = {"error": exc.message}
+                item.done.set()
+                continue
+            except Exception as exc:
+                self.emit(sess, "error", {"message": str(exc)})
+                item.status_code = 502
+                item.payload = {"error": str(exc)}
+                item.done.set()
+                continue
+
+            if is_hallucination(transcript_text):
+                item.status_code = 202
+                item.payload = {
+                    "accepted": True,
+                    "vadTriggered": True,
+                    "hallucinationDropped": True,
+                    "rms": round(item.rms, 2),
+                    "audioFilesWritten": self.audio_files_written,
+                }
+                item.done.set()
+                continue
+
+            with self.lock:
+                sess.transcripts.append(transcript_text)
+                sess.pending_lines.append(transcript_text)
+
+            self.emit(sess, "transcript", {"text": transcript_text, "rms": round(item.rms, 2)})
+
+            item.status_code = 200
+            item.payload = {
+                "accepted": True,
+                "vadTriggered": True,
+                "transcript": transcript_text,
+                "rms": round(item.rms, 2),
+                "audioFilesWritten": self.audio_files_written,
+            }
+            item.done.set()
+
+    def enqueue_audio(self, sess: DaemonSession, wav_bytes: bytes, rms: float) -> _AudioQueueItem:
+        item = _AudioQueueItem(wav_bytes=wav_bytes, rms=rms, language=sess.language)
+        dropped: _AudioQueueItem | None = None
+        with sess.audio_cond:
+            if sess.status != "active":
+                item.status_code = 409
+                item.payload = {"error": "Session is not active"}
+                item.done.set()
+                return item
+            self.ensure_worker(sess)
+            if len(sess.audio_deque) >= QUEUE_MAXSIZE:
+                dropped = sess.audio_deque.popleft()
+            sess.audio_deque.append(item)
+            sess.audio_cond.notify()
+        if dropped is not None:
+            dropped.status_code = 202
+            dropped.payload = {
+                "accepted": True,
+                "vadTriggered": True,
+                "dropped": True,
+                "audioFilesWritten": self.audio_files_written,
+            }
+            dropped.done.set()
+        return item
+
+    def stop_session(self, sess: DaemonSession) -> None:
+        with sess.stop_lock:
+            already_stopped = sess.status == "stopped"
+            if sess.capture_stop_event is not None:
+                sess.capture_stop_event.set()
+            queued_items: list[_AudioQueueItem] = []
+            with sess.audio_cond:
+                sess.status = "stopped"
+                while sess.audio_deque:
+                    queued_items.append(sess.audio_deque.popleft())
+                sess.audio_cond.notify_all()
+            for q_item in queued_items:
+                q_item.status_code = 409
+                q_item.payload = {"error": "Session is not active"}
+                q_item.done.set()
+            for w in sess.capture_workers:
+                w.stop_proc()
+                w.join(timeout=2.0)
+            if sess.capture_linker is not None:
+                sess.capture_linker.join(timeout=2.0)
+            if not already_stopped:
+                self.emit(sess, "status", {"sessionId": sess.session_id, "status": "stopped"})
+            with self.lock:
+                for sub in list(sess.subscribers):
+                    try:
+                        sub.put_nowait(None)
+                    except queue.Full:
+                        pass
+
+    def stop_all_sessions(self) -> None:
+        with self.lock:
+            sessions = list(self.sessions.values())
+        for sess in sessions:
+            self.stop_session(sess)
+
+
+class _CopilotHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 128
+
+    def __init__(self, addr: tuple[str, int], state: CopilotDaemonState) -> None:
+        self.state = state
+        super().__init__(addr, _CopilotHandler)
+
+
+class _CopilotHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        return
+
+    def _authorized(self) -> bool:
+        state: CopilotDaemonState = self.server.state  # type: ignore[attr-defined]
+        return verify_bearer_header(self.headers.get("Authorization"), state.token)
+
+    def _send_json(self, code: int, payload: Any) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def _read_body(self) -> bytes:
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is None or not raw_cl.strip():
+            return b""
+        try:
+            cl = int(raw_cl.strip())
+        except ValueError as exc:
+            raise BadRequestError("Invalid Content-Length header") from exc
+        if cl < 0:
+            raise BadRequestError("Negative Content-Length header")
+        if cl > MAX_REQUEST_BODY_BYTES:
+            raise BadRequestError("Request body exceeds 64 MiB limit")
+        return self.rfile.read(cl) if cl > 0 else b""
+
+    def _read_json(self) -> Any:
+        raw = self._read_body()
+        if not raw:
+            return {}
+        return json.loads(raw.decode("utf-8"))
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._dispatch("GET")
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._dispatch("POST")
+
+    def do_PUT(self) -> None:  # noqa: N802
+        self._dispatch("PUT")
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._dispatch("DELETE")
+
+    def _dispatch(self, method: str) -> None:
+        state: CopilotDaemonState = self.server.state  # type: ignore[attr-defined]
+        path = urlparse(self.path).path.rstrip("/") or "/"
+
+        if not self._authorized():
+            self._send_json(401, {"error": "Unauthorized"})
+            return
+
+        try:
+            if path == "/health" and method == "GET":
+                with state.lock:
+                    active_count = len([s for s in state.sessions.values() if s.status == "active"])
+                self._send_json(
+                    200,
+                    {
+                        "status": "OK",
+                        "service": "adstratica-copilot",
+                        "audioFilesWritten": state.audio_files_written,
+                        "activeSessions": active_count,
+                    },
+                )
+                return
+
+            if path == "/profiles":
+                if method == "GET":
+                    self._send_json(200, {"profiles": state.profile_store.list_profiles()})
+                    return
+                if method == "POST":
+                    body = self._read_json()
+                    prof = state.profile_store.create_profile(body)
+                    self._send_json(201, prof)
+                    return
+
+            segments = [unquote(s) for s in path.split("/") if s]
+            if len(segments) == 2 and segments[0] == "profiles":
+                pid = segments[1]
+                if method == "PUT":
+                    body = self._read_json()
+                    prof = state.profile_store.update_profile(pid, body)
+                    self._send_json(200, prof)
+                    return
+                if method == "DELETE":
+                    state.profile_store.delete_profile(pid)
+                    self._send_json(200, {"status": "deleted", "id": pid})
+                    return
+
+            if path == "/sessions":
+                if method == "GET":
+                    with state.lock:
+                        sessions = [
+                            {
+                                "sessionId": s.session_id,
+                                "profileId": s.profile_id,
+                                "language": s.language,
+                                "status": s.status,
+                            }
+                            for s in state.sessions.values()
+                        ]
+                    self._send_json(200, {"sessions": sessions})
+                    return
+                if method == "POST":
+                    body = self._read_json()
+                    if not isinstance(body, dict):
+                        self._send_json(400, {"error": "Session payload must be JSON object"})
+                        return
+                    profile_id = str(body.get("profileId") or "ttrpg-session").strip()
+                    if not state.profile_store.get_profile(profile_id):
+                        self._send_json(404, {"error": f"Unknown profile '{profile_id}'"})
+                        return
+                    raw_vad = body.get("vadThreshold", DEFAULT_VAD_THRESHOLD)
+                    if isinstance(raw_vad, bool):
+                        raise BadRequestError("vadThreshold must be a number >= 0")
+                    try:
+                        vad_threshold = float(raw_vad)
+                    except (TypeError, ValueError) as exc:
+                        raise BadRequestError("vadThreshold must be a number >= 0") from exc
+                    if not math.isfinite(vad_threshold) or vad_threshold < 0:
+                        raise BadRequestError("vadThreshold must be a finite number >= 0")
+
+                    raw_source = body.get("audioSource")
+                    audio_source = (
+                        str(raw_source).strip()
+                        if raw_source is not None and str(raw_source).strip()
+                        else "client_stream"
+                    )
+                    if audio_source not in {"client_stream", "pipewire_host"}:
+                        raise BadRequestError("audioSource must be 'client_stream' or 'pipewire_host'")
+
+                    if audio_source == "pipewire_host" and not shutil.which("pw-record"):
+                        self._send_json(
+                            503,
+                            {"error": "pw-record not found in PATH for pipewire_host capture"},
+                        )
+                        return
+
+                    sid = f"sess_{secrets.token_hex(6)}"
+                    sess = DaemonSession(
+                        session_id=sid,
+                        profile_id=profile_id,
+                        language=str(body.get("language") or "auto"),
+                        title=str(body.get("title") or ""),
+                        audio_source=audio_source,
+                        vad_threshold=vad_threshold,
+                        context_text=str(body.get("contextText") or ""),
+                    )
+
+                    if audio_source == "pipewire_host":
+                        stop_ev = threading.Event()
+                        printer = _DaemonCapturePrinter(state, sess)
+
+                        def on_pw_transcript(speaker: str, text: str) -> None:
+                            line = f"[{speaker}] {text}"
+                            with state.lock:
+                                sess.transcripts.append(line)
+                                sess.pending_lines.append(line)
+                            state.emit(sess, "transcript", {"text": line, "speaker": speaker})
+
+                        discord_props = (
+                            f'{{ node.name="{DISCORD_NODE_NAME}" '
+                            'node.description="Adstratica Copilot Discord Capture" }'
+                        )
+                        discord_cmd = [
+                            "pw-record",
+                            "--target",
+                            "0",
+                            "--latency",
+                            "100ms",
+                            "-P",
+                            discord_props,
+                            "--rate",
+                            str(SAMPLE_RATE),
+                            "--channels",
+                            str(CHANNELS),
+                            "--format",
+                            "s16",
+                            "--raw",
+                            "-",
+                        ]
+                        party_worker = AudioCaptureWorker(
+                            speaker_label="Party",
+                            pw_cmd=discord_cmd,
+                            vad_threshold=vad_threshold,
+                            whisper_client=state.whisper_client,
+                            on_transcript=on_pw_transcript,
+                            printer=printer,
+                            stop_event=stop_ev,
+                            wav_record_path=None,
+                        )
+                        workers = [party_worker]
+                        if not bool(body.get("noMic")):
+                            mic_cmd = [
+                                "pw-record",
+                                "--latency",
+                                "100ms",
+                                "--rate",
+                                str(SAMPLE_RATE),
+                                "--channels",
+                                str(CHANNELS),
+                                "--format",
+                                "s16",
+                                "--raw",
+                                "-",
+                            ]
+                            mic_target = str(body.get("mic") or "").strip()
+                            if mic_target:
+                                mic_cmd = [mic_cmd[0], "--target", mic_target, *mic_cmd[1:]]
+                            workers.append(
+                                AudioCaptureWorker(
+                                    speaker_label="Me",
+                                    pw_cmd=mic_cmd,
+                                    vad_threshold=vad_threshold,
+                                    whisper_client=state.whisper_client,
+                                    on_transcript=on_pw_transcript,
+                                    printer=printer,
+                                    stop_event=stop_ev,
+                                    wav_record_path=None,
+                                )
+                            )
+                        app_patterns = body.get("appPatterns")
+                        patterns = (
+                            [str(p) for p in app_patterns if str(p).strip()]
+                            if isinstance(app_patterns, list)
+                            else list(DEFAULT_APP_PATTERNS)
+                        )
+                        linker = PipeWireLinker(
+                            patterns=patterns,
+                            capture_node_name=DISCORD_NODE_NAME,
+                            printer=printer,
+                            stop_event=stop_ev,
+                        )
+                        sess.capture_stop_event = stop_ev
+                        sess.capture_workers = workers
+                        sess.capture_linker = linker
+
+                    with state.lock:
+                        state.sessions[sid] = sess
+                    if sess.capture_workers:
+                        for w in sess.capture_workers:
+                            w.start()
+                        if sess.capture_linker is not None:
+                            sess.capture_linker.start()
+                    state.emit(
+                        sess,
+                        "status",
+                        {
+                            "sessionId": sid,
+                            "status": "active",
+                            "profileId": profile_id,
+                            "audioSource": audio_source,
+                        },
+                    )
+                    self._send_json(
+                        201,
+                        {
+                            "sessionId": sid,
+                            "profileId": profile_id,
+                            "language": sess.language,
+                            "audioSource": audio_source,
+                            "status": "active",
+                        },
+                    )
+                    return
+
+            if len(segments) == 3 and segments[0] == "sessions":
+                sid = segments[1]
+                action = segments[2]
+                with state.lock:
+                    sess = state.sessions.get(sid)
+                if not sess:
+                    self._send_json(404, {"error": f"Session '{sid}' not found"})
+                    return
+
+                if action == "events" and method == "GET":
+                    self._handle_sse(sess)
+                    return
+
+                if action == "audio" and method == "POST":
+                    raw = self._read_body()
+                    with state.lock:
+                        is_active = sess.status == "active"
+                    if not is_active:
+                        self._send_json(409, {"error": "Session is not active"})
+                        return
+                    try:
+                        pcm = extract_pcm_payload(raw, self.headers.get("Content-Type") or "")
+                    except (ValueError, json.JSONDecodeError) as exc:
+                        self._send_json(400, {"error": str(exc)})
+                        return
+                    if not pcm:
+                        self._send_json(400, {"error": "Empty audio payload"})
+                        return
+                    rms = rms_s16le(pcm)
+                    if rms < sess.vad_threshold:
+                        self._send_json(
+                            202,
+                            {
+                                "accepted": True,
+                                "vadTriggered": False,
+                                "rms": round(rms, 2),
+                                "audioFilesWritten": state.audio_files_written,
+                            },
+                        )
+                        return
+
+                    wav_bytes = pcm_to_wav_bytes(pcm)
+                    item = state.enqueue_audio(sess, wav_bytes, rms)
+                    finished = item.done.wait(timeout=60.0)
+                    if not finished:
+                        self._send_json(202, {"accepted": True, "queued": True, "audioFilesWritten": 0})
+                        return
+                    self._send_json(item.status_code, item.payload)
+                    return
+
+                if action == "flush" and method == "POST":
+                    self._read_body()
+                    with state.lock:
+                        pending = list(sess.pending_lines)
+                        sess.pending_lines.clear()
+                        profile = state.profile_store.get_profile(sess.profile_id) or {}
+                        ctx = sess.context_text
+                    if pending:
+                        try:
+                            analysis = sess.agy_client.analyze_batch(
+                                profile=profile,
+                                lines=pending,
+                                context_text=ctx,
+                            )
+                        except AgyUpstreamError as exc:
+                            with state.lock:
+                                sess.pending_lines = pending + sess.pending_lines
+                            state.emit(
+                                sess,
+                                "error",
+                                {"message": exc.message, "statusCode": exc.status_code},
+                            )
+                            self._send_json(exc.status_code, {"error": exc.message})
+                            return
+
+                        with state.lock:
+                            if analysis.get("notes"):
+                                for ln in str(analysis["notes"]).splitlines():
+                                    if ln.strip() and ln not in sess.notes:
+                                        sess.notes.append(ln)
+
+                            default_cue_title = f"{profile.get('name', 'Copilot')} Cue"
+                            for raw_cue in analysis.get("cues") or []:
+                                if not isinstance(raw_cue, dict):
+                                    continue
+                                text = str(raw_cue.get("text") or "").strip()
+                                if not text:
+                                    continue
+                                title = str(raw_cue.get("title") or default_cue_title).strip() or default_cue_title
+                                category = str(raw_cue.get("category") or "cue").strip() or "cue"
+                                if any(
+                                    ex["title"].strip().lower() == title.lower()
+                                    and ex["text"].strip().lower() == text.lower()
+                                    for ex in sess.cues
+                                ):
+                                    continue
+                                sess.cues.append(
+                                    {
+                                        "id": f"cue_{len(sess.cues) + 1}",
+                                        "category": category,
+                                        "title": title,
+                                        "text": text,
+                                        "pinned": False,
+                                    }
+                                )
+
+                            default_etype = (profile.get("entityTypes") or ["Concept"])[0]
+                            for raw_ent in analysis.get("entities") or []:
+                                if not isinstance(raw_ent, dict):
+                                    continue
+                                name = str(raw_ent.get("name") or "").strip()
+                                if not name:
+                                    continue
+                                etype = str(raw_ent.get("type") or default_etype).strip() or default_etype
+                                aliases = [
+                                    str(a).strip()
+                                    for a in (raw_ent.get("aliases") or [])
+                                    if str(a).strip()
+                                ]
+                                summary = str(raw_ent.get("summary") or "").strip()
+                                incoming_keys = {name.lower()} | {a.lower() for a in aliases}
+                                matched_ent: dict[str, Any] | None = None
+                                for ex in sess.entities:
+                                    ex_keys = {ex["name"].strip().lower()} | {
+                                        str(a).strip().lower() for a in ex.get("aliases", [])
+                                    }
+                                    if incoming_keys & ex_keys:
+                                        matched_ent = ex
+                                        break
+                                if matched_ent is not None:
+                                    existing_aliases = list(matched_ent.get("aliases") or [])
+                                    existing_keys = {matched_ent["name"].strip().lower()} | {
+                                        a.strip().lower() for a in existing_aliases
+                                    }
+                                    for candidate_alias in [name, *aliases]:
+                                        if candidate_alias.lower() not in existing_keys:
+                                            existing_aliases.append(candidate_alias)
+                                            existing_keys.add(candidate_alias.lower())
+                                    matched_ent["aliases"] = existing_aliases
+                                    if not matched_ent.get("summary") and summary:
+                                        matched_ent["summary"] = summary
+                                else:
+                                    sess.entities.append(
+                                        {
+                                            "id": f"ent_{len(sess.entities) + 1}",
+                                            "name": name,
+                                            "type": etype,
+                                            "aliases": aliases,
+                                            "summary": summary,
+                                        }
+                                    )
+
+                            md = "\n".join(sess.notes) or "- (no transcript yet)"
+                            cues_out = list(sess.cues)
+                            ents_out = list(sess.entities)
+
+                        state.emit(sess, "notes", {"markdown": md, "flushed": True})
+                        if cues_out:
+                            state.emit(sess, "cues", {"cues": cues_out})
+                        if ents_out:
+                            state.emit(sess, "entities", {"entities": ents_out})
+                    else:
+                        with state.lock:
+                            md = "\n".join(sess.notes) or "- (no transcript yet)"
+                            cues_out = list(sess.cues)
+                            ents_out = list(sess.entities)
+                        state.emit(sess, "notes", {"markdown": md, "flushed": True})
+                    self._send_json(
+                        200,
+                        {"status": "flushed", "notes": md, "cues": cues_out, "entities": ents_out},
+                    )
+                    return
+
+                if action == "ask" and method == "POST":
+                    body = self._read_json()
+                    question = str(body.get("question") or "").strip() if isinstance(body, dict) else ""
+                    if not question:
+                        self._send_json(400, {"error": "question is required"})
+                        return
+                    extra_ctx = str(body.get("contextText") or "").strip() if isinstance(body, dict) else ""
+                    with state.lock:
+                        profile = state.profile_store.get_profile(sess.profile_id) or {}
+                        transcripts = list(sess.transcripts)
+                        combined_ctx = "\n\n".join([c for c in (sess.context_text, extra_ctx) if c])
+                    try:
+                        answer = sess.agy_client.ask(
+                            question=question,
+                            profile=profile,
+                            context_text=combined_ctx,
+                            transcript_lines=transcripts,
+                        )
+                    except AgyUpstreamError as exc:
+                        state.emit(
+                            sess,
+                            "error",
+                            {"message": exc.message, "statusCode": exc.status_code},
+                        )
+                        self._send_json(exc.status_code, {"error": exc.message})
+                        return
+                    state.emit(sess, "ask", {"question": question, "answer": answer})
+                    self._send_json(200, {"question": question, "answer": answer})
+                    return
+
+                if action == "recap" and method == "POST":
+                    self._read_body()
+                    with state.lock:
+                        profile = state.profile_store.get_profile(sess.profile_id) or {}
+                        transcripts = list(sess.transcripts)
+                        notes = list(sess.notes)
+                        ctx = sess.context_text
+                    try:
+                        recap_md = sess.agy_client.generate_recap(
+                            profile=profile,
+                            transcript_lines=transcripts,
+                            notes_lines=notes,
+                            context_text=ctx,
+                        )
+                    except AgyUpstreamError as exc:
+                        state.emit(
+                            sess,
+                            "error",
+                            {"message": exc.message, "statusCode": exc.status_code},
+                        )
+                        self._send_json(exc.status_code, {"error": exc.message})
+                        return
+                    state.emit(sess, "recap", {"markdown": recap_md})
+                    self._send_json(200, {"recap": recap_md, "recapMarkdown": recap_md})
+                    return
+
+                if action == "stop" and method == "POST":
+                    self._read_body()
+                    state.stop_session(sess)
+                    self._send_json(200, {"sessionId": sid, "status": "stopped"})
+                    return
+
+            self._send_json(404, {"error": "Not found"})
+        except BadRequestError as exc:
+            self._send_json(400, {"error": str(exc)})
+        except ProfileError as exc:
+            self._send_json(exc.status_code, {"error": exc.message})
+        except json.JSONDecodeError as exc:
+            self._send_json(400, {"error": f"Invalid JSON: {exc}"})
+        except Exception as exc:
+            self._send_json(500, {"error": str(exc)})
+
+    def _handle_sse(self, sess: DaemonSession) -> None:
+        state: CopilotDaemonState = self.server.state  # type: ignore[attr-defined]
+        q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=128)
+        with state.lock:
+            sess.subscribers.append(q)
+            snapshot_transcripts = list(sess.transcripts)
+            snapshot_notes = "\n".join(sess.notes)
+            snapshot_cues = list(sess.cues)
+            snapshot_entities = list(sess.entities)
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        try:
+            init_frame = f"event: status\ndata: {json.dumps({'sessionId': sess.session_id, 'status': sess.status})}\n\n"
+            self.wfile.write(init_frame.encode("utf-8"))
+            if snapshot_transcripts:
+                t_frame = f"event: transcript\ndata: {json.dumps({'text': snapshot_transcripts[-1]}, ensure_ascii=False)}\n\n"
+                self.wfile.write(t_frame.encode("utf-8"))
+            if snapshot_notes:
+                n_frame = f"event: notes\ndata: {json.dumps({'markdown': snapshot_notes}, ensure_ascii=False)}\n\n"
+                self.wfile.write(n_frame.encode("utf-8"))
+            if snapshot_cues:
+                c_frame = f"event: cues\ndata: {json.dumps({'cues': snapshot_cues}, ensure_ascii=False)}\n\n"
+                self.wfile.write(c_frame.encode("utf-8"))
+            if snapshot_entities:
+                e_frame = f"event: entities\ndata: {json.dumps({'entities': snapshot_entities}, ensure_ascii=False)}\n\n"
+                self.wfile.write(e_frame.encode("utf-8"))
+            self.wfile.flush()
+
+            while True:
+                try:
+                    item = q.get(timeout=0.5)
+                except queue.Empty:
+                    if sess.status == "stopped":
+                        break
+                    # Keepalive comment to detect disconnected socket cleanly
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    continue
+                if item is None:
+                    break
+                frame = f"event: {item['event']}\ndata: {json.dumps(item['data'], ensure_ascii=False)}\n\n"
+                self.wfile.write(frame.encode("utf-8"))
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            with state.lock:
+                if q in sess.subscribers:
+                    sess.subscribers.remove(q)
+
+
+class CopilotDaemonRunner:
+    """Lifecycle controller for the 127.0.0.1 Copilot HTTP/SSE daemon."""
+
+    def __init__(
+        self,
+        *,
+        host: str = DEFAULT_DAEMON_HOST,
+        port: int = DEFAULT_DAEMON_PORT,
+        token_path: Path,
+        whisper_model: Path = DEFAULT_WHISPER_MODEL,
+        whisper_url: str | None = None,
+        language: str = "auto",
+        profiles_path: Path | None = None,
+    ) -> None:
+        self.host = resolve_daemon_host(host)
+        self.port = resolve_daemon_port(port)
+        self.token_path = token_path.expanduser()
+        self.token = ensure_token(self.token_path)
+        self.whisper_client = WhisperServerManager(
+            model_path=whisper_model,
+            language=language,
+            external_url=resolve_whisper_url(whisper_url),
+        )
+        resolved_profiles = profiles_path or (self.token_path.parent / "profiles.json")
+        self.profile_store = ProfileStore(storage_path=resolved_profiles)
+        self.state = CopilotDaemonState(
+            token=self.token,
+            token_path=self.token_path,
+            whisper_client=self.whisper_client,
+            profile_store=self.profile_store,
+        )
+        self.server = _CopilotHTTPServer((self.host, self.port), self.state)
+        self._thread: threading.Thread | None = None
+
+    @property
+    def actual_port(self) -> int:
+        return int(self.server.server_address[1])
+
+    @property
+    def base_url(self) -> str:
+        return f"http://{self.host}:{self.actual_port}"
+
+    def start_background(self) -> "CopilotDaemonRunner":
+        if self._thread is None:
+            self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+            self._thread.start()
+        return self
+
+    def serve_forever(self) -> None:
+        self.server.serve_forever()
+
+    def stop(self) -> None:
+        self.state.stop_all_sessions()
+        self.server.shutdown()
+        self.server.server_close()
+        self.whisper_client.stop()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
