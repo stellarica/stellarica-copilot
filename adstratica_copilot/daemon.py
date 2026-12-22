@@ -6,22 +6,34 @@ import collections
 import dataclasses
 import json
 import math
+import os
 import queue
 import secrets
 import shutil
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
+from . import __version__
 from .audio import (
     AudioCaptureWorker,
     PipeWireLinker,
     extract_pcm_payload,
     pcm_to_wav_bytes,
     rms_s16le,
+)
+from .batch_audio import (
+    MAX_CHUNK_SECONDS,
+    AudioProbeInfo,
+    AudioValidationError,
+    BatchAudioJob,
+    execute_batch_audio_job,
+    merge_analysis_into_lists,
+    probe_audio_file,
 )
 from .config import (
     CHANNELS,
@@ -44,6 +56,7 @@ from .token_auth import ensure_token, verify_bearer_header
 from .whisper_client import WhisperServerManager, WhisperUpstreamError
 
 MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024
+MAX_BATCH_AUDIO_UPLOAD_BYTES = 500 * 1024 * 1024
 
 
 class BadRequestError(ValueError):
@@ -83,8 +96,10 @@ class DaemonSession:
     transcripts: list[str] = dataclasses.field(default_factory=list)
     pending_lines: list[str] = dataclasses.field(default_factory=list)
     notes: list[str] = dataclasses.field(default_factory=list)
+    recap_markdown: str = ""
     cues: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     entities: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    jobs: dict[str, BatchAudioJob] = dataclasses.field(default_factory=dict)
     subscribers: list[queue.Queue[dict[str, Any] | None]] = dataclasses.field(default_factory=list)
     agy_client: AgyClient = dataclasses.field(default_factory=AgyClient)
     audio_deque: collections.deque[_AudioQueueItem] = dataclasses.field(
@@ -218,9 +233,106 @@ class CopilotDaemonState:
             dropped.done.set()
         return item
 
+    def start_batch_audio_job(
+        self,
+        sess: DaemonSession,
+        *,
+        source_path: Path,
+        filename: str = "audio",
+        delete_source: bool = True,
+        max_chunk_sec: float = MAX_CHUNK_SECONDS,
+        job_id: str | None = None,
+    ) -> tuple[BatchAudioJob, AudioProbeInfo]:
+        with self.lock:
+            if sess.status != "active":
+                if delete_source:
+                    source_path.unlink(missing_ok=True)
+                raise BadRequestError("Session is not active")
+            profile = self.profile_store.get_profile(sess.profile_id) or {}
+            ctx_text = sess.context_text
+            lang = sess.language
+
+        try:
+            probe = probe_audio_file(source_path)
+        except Exception:
+            if delete_source:
+                source_path.unlink(missing_ok=True)
+            raise
+
+        jid = (job_id or "").strip() or f"job_{secrets.token_hex(6)}"
+        job = BatchAudioJob(
+            job_id=jid,
+            session_id=sess.session_id,
+            filename=filename,
+            duration_sec=probe.duration_sec,
+        )
+        with self.lock:
+            sess.jobs[jid] = job
+
+        def handle_transcript(t_payload: dict[str, Any]) -> None:
+            line = str(t_payload.get("text") or "").strip()
+            if line:
+                with self.lock:
+                    sess.transcripts.append(line)
+            self.emit(sess, "transcript", t_payload)
+
+        def handle_analysis(analysis: dict[str, Any]) -> list[str]:
+            with self.lock:
+                md, cues_out, ents_out = merge_analysis_into_lists(
+                    sess.notes, sess.cues, sess.entities, profile, analysis
+                )
+                notes_copy = list(sess.notes)
+            self.emit(sess, "notes", {"markdown": md, "flushed": True, "jobId": jid})
+            if cues_out:
+                self.emit(sess, "cues", {"cues": cues_out, "jobId": jid})
+            if ents_out:
+                self.emit(sess, "entities", {"entities": ents_out, "jobId": jid})
+            return notes_copy
+
+        def handle_recap(recap_md: str) -> None:
+            with self.lock:
+                sess.recap_markdown = recap_md
+            self.emit(sess, "recap", {"markdown": recap_md, "jobId": jid})
+
+        worker = threading.Thread(
+            target=execute_batch_audio_job,
+            kwargs={
+                "job": job,
+                "source_path": source_path,
+                "whisper_client": self.whisper_client,
+                "agy_client": sess.agy_client,
+                "profile": profile,
+                "language": lang,
+                "context_text": ctx_text,
+                "max_chunk_sec": max_chunk_sec,
+                "delete_source": delete_source,
+                "on_progress": lambda p: self.emit(sess, "progress", p),
+                "on_transcript": handle_transcript,
+                "on_analysis": handle_analysis,
+                "on_recap": handle_recap,
+                "on_error": lambda e: self.emit(sess, "error", e),
+            },
+            daemon=True,
+        )
+        worker.start()
+        return job, probe
+
+    def cancel_batch_job(self, sess: DaemonSession, job_id: str) -> BatchAudioJob | None:
+        with self.lock:
+            job = sess.jobs.get(job_id)
+        if job is None:
+            return None
+        job.cancel()
+        job.done_event.wait(timeout=2.5)
+        return job
+
     def stop_session(self, sess: DaemonSession) -> None:
         with sess.stop_lock:
             already_stopped = sess.status == "stopped"
+            with self.lock:
+                active_jobs = list(sess.jobs.values())
+            for job in active_jobs:
+                job.cancel()
             if sess.capture_stop_event is not None:
                 sess.capture_stop_event.set()
             queued_items: list[_AudioQueueItem] = []
@@ -233,6 +345,8 @@ class CopilotDaemonState:
                 q_item.status_code = 409
                 q_item.payload = {"error": "Session is not active"}
                 q_item.done.set()
+            for job in active_jobs:
+                job.done_event.wait(timeout=2.5)
             for w in sess.capture_workers:
                 w.stop_proc()
                 w.join(timeout=2.0)
@@ -300,6 +414,36 @@ class _CopilotHandler(BaseHTTPRequestHandler):
             raise BadRequestError("Request body exceeds 64 MiB limit")
         return self.rfile.read(cl) if cl > 0 else b""
 
+    def _stream_body_to_tempfile(self, suffix: str = ".upload") -> Path:
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is None or not raw_cl.strip():
+            raise BadRequestError("Content-Length header is required for audio upload")
+        try:
+            cl = int(raw_cl.strip())
+        except ValueError as exc:
+            raise BadRequestError("Invalid Content-Length header") from exc
+        if cl <= 0:
+            raise BadRequestError("Empty audio upload payload")
+        if cl > MAX_BATCH_AUDIO_UPLOAD_BYTES:
+            raise ProfileError(413, "Audio upload exceeds 500 MiB limit")
+
+        fd, raw_tmp = tempfile.mkstemp(prefix="adstratica-daemon-upload-", suffix=suffix)
+        tmp_path = Path(raw_tmp)
+        try:
+            os.chmod(tmp_path, 0o600)
+            remaining = cl
+            with os.fdopen(fd, "wb") as out_f:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(65536, remaining))
+                    if not chunk:
+                        raise BadRequestError("Unexpected EOF while reading audio upload body")
+                    out_f.write(chunk)
+                    remaining -= len(chunk)
+            return tmp_path
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
     def _read_json(self) -> Any:
         raw = self._read_body()
         if not raw:
@@ -335,6 +479,7 @@ class _CopilotHandler(BaseHTTPRequestHandler):
                     {
                         "status": "OK",
                         "service": "adstratica-copilot",
+                        "version": __version__,
                         "audioFilesWritten": state.audio_files_written,
                         "activeSessions": active_count,
                     },
@@ -403,8 +548,10 @@ class _CopilotHandler(BaseHTTPRequestHandler):
                         if raw_source is not None and str(raw_source).strip()
                         else "client_stream"
                     )
-                    if audio_source not in {"client_stream", "pipewire_host"}:
-                        raise BadRequestError("audioSource must be 'client_stream' or 'pipewire_host'")
+                    if audio_source not in {"client_stream", "pipewire_host", "file_upload"}:
+                        raise BadRequestError(
+                            "audioSource must be 'client_stream', 'pipewire_host', or 'file_upload'"
+                        )
 
                     if audio_source == "pipewire_host" and not shutil.which("pw-record"):
                         self._send_json(
@@ -591,6 +738,74 @@ class _CopilotHandler(BaseHTTPRequestHandler):
                     self._send_json(item.status_code, item.payload)
                     return
 
+                if action in {"batch-audio", "upload-audio"} and method == "POST":
+                    with state.lock:
+                        is_active = sess.status == "active"
+                    if not is_active:
+                        self._send_json(409, {"error": "Session is not active"})
+                        return
+
+                    parsed_url = urlparse(self.path)
+                    qs = parse_qs(parsed_url.query)
+                    ct = (self.headers.get("Content-Type") or "").lower()
+                    temp_root = Path(tempfile.gettempdir()).resolve()
+
+                    if "application/json" in ct:
+                        body = self._read_json()
+                        if not isinstance(body, dict):
+                            raise BadRequestError("batch-audio JSON payload must be an object")
+                        raw_fp = str(body.get("filePath") or "").strip()
+                        if not raw_fp:
+                            raise BadRequestError("filePath is required")
+                        source_path = Path(raw_fp).resolve()
+                        if not source_path.is_relative_to(temp_root):
+                            raise BadRequestError("filePath must reside within system temp directory")
+                        filename = str(body.get("filename") or source_path.name)
+                        delete_source = bool(body.get("deleteSource", True))
+                        raw_max_chunk = body.get("maxChunkSec", MAX_CHUNK_SECONDS)
+                        try:
+                            max_chunk_sec = float(raw_max_chunk)
+                        except (TypeError, ValueError) as exc:
+                            raise BadRequestError("maxChunkSec must be a positive number") from exc
+                        if not math.isfinite(max_chunk_sec) or max_chunk_sec <= 0:
+                            raise BadRequestError("maxChunkSec must be a finite number > 0")
+                        req_job_id = str(body.get("jobId") or "").strip() or None
+                    else:
+                        filename = (qs.get("filename") or ["upload.audio"])[0]
+                        raw_max_q = (qs.get("maxChunkSec") or [str(MAX_CHUNK_SECONDS)])[0]
+                        try:
+                            max_chunk_sec = float(raw_max_q)
+                        except (TypeError, ValueError) as exc:
+                            raise BadRequestError("maxChunkSec must be a positive number") from exc
+                        if not math.isfinite(max_chunk_sec) or max_chunk_sec <= 0:
+                            raise BadRequestError("maxChunkSec must be a finite number > 0")
+                        req_job_id = (qs.get("jobId") or [""])[0].strip() or None
+                        suffix = Path(filename).suffix or ".upload"
+                        source_path = self._stream_body_to_tempfile(suffix=suffix)
+                        delete_source = True
+
+                    job, probe = state.start_batch_audio_job(
+                        sess,
+                        source_path=source_path,
+                        filename=filename,
+                        delete_source=delete_source,
+                        max_chunk_sec=max_chunk_sec,
+                        job_id=req_job_id,
+                    )
+                    self._send_json(
+                        202,
+                        {
+                            "jobId": job.job_id,
+                            "sessionId": sess.session_id,
+                            "status": job.status,
+                            "filename": filename,
+                            "durationSec": probe.duration_sec,
+                            "codecName": probe.codec_name,
+                            "formatName": probe.format_name,
+                        },
+                    )
+                    return
+
                 if action == "flush" and method == "POST":
                     self._read_body()
                     with state.lock:
@@ -617,85 +832,9 @@ class _CopilotHandler(BaseHTTPRequestHandler):
                             return
 
                         with state.lock:
-                            if analysis.get("notes"):
-                                for ln in str(analysis["notes"]).splitlines():
-                                    if ln.strip() and ln not in sess.notes:
-                                        sess.notes.append(ln)
-
-                            default_cue_title = f"{profile.get('name', 'Copilot')} Cue"
-                            for raw_cue in analysis.get("cues") or []:
-                                if not isinstance(raw_cue, dict):
-                                    continue
-                                text = str(raw_cue.get("text") or "").strip()
-                                if not text:
-                                    continue
-                                title = str(raw_cue.get("title") or default_cue_title).strip() or default_cue_title
-                                category = str(raw_cue.get("category") or "cue").strip() or "cue"
-                                if any(
-                                    ex["title"].strip().lower() == title.lower()
-                                    and ex["text"].strip().lower() == text.lower()
-                                    for ex in sess.cues
-                                ):
-                                    continue
-                                sess.cues.append(
-                                    {
-                                        "id": f"cue_{len(sess.cues) + 1}",
-                                        "category": category,
-                                        "title": title,
-                                        "text": text,
-                                        "pinned": False,
-                                    }
-                                )
-
-                            default_etype = (profile.get("entityTypes") or ["Concept"])[0]
-                            for raw_ent in analysis.get("entities") or []:
-                                if not isinstance(raw_ent, dict):
-                                    continue
-                                name = str(raw_ent.get("name") or "").strip()
-                                if not name:
-                                    continue
-                                etype = str(raw_ent.get("type") or default_etype).strip() or default_etype
-                                aliases = [
-                                    str(a).strip()
-                                    for a in (raw_ent.get("aliases") or [])
-                                    if str(a).strip()
-                                ]
-                                summary = str(raw_ent.get("summary") or "").strip()
-                                incoming_keys = {name.lower()} | {a.lower() for a in aliases}
-                                matched_ent: dict[str, Any] | None = None
-                                for ex in sess.entities:
-                                    ex_keys = {ex["name"].strip().lower()} | {
-                                        str(a).strip().lower() for a in ex.get("aliases", [])
-                                    }
-                                    if incoming_keys & ex_keys:
-                                        matched_ent = ex
-                                        break
-                                if matched_ent is not None:
-                                    existing_aliases = list(matched_ent.get("aliases") or [])
-                                    existing_keys = {matched_ent["name"].strip().lower()} | {
-                                        a.strip().lower() for a in existing_aliases
-                                    }
-                                    for candidate_alias in [name, *aliases]:
-                                        if candidate_alias.lower() not in existing_keys:
-                                            existing_aliases.append(candidate_alias)
-                                            existing_keys.add(candidate_alias.lower())
-                                    matched_ent["aliases"] = existing_aliases
-                                    if not matched_ent.get("summary") and summary:
-                                        matched_ent["summary"] = summary
-                                else:
-                                    sess.entities.append(
-                                        {
-                                            "id": f"ent_{len(sess.entities) + 1}",
-                                            "name": name,
-                                            "type": etype,
-                                            "aliases": aliases,
-                                            "summary": summary,
-                                        }
-                                    )
-
-                            md = "\n".join(sess.notes) or "- (no transcript yet)"
-                            cues_out = list(sess.cues)
-                            ents_out = list(sess.entities)
+                            md, cues_out, ents_out = merge_analysis_into_lists(
+                                sess.notes, sess.cues, sess.entities, profile, analysis
+                            )
 
                         state.emit(sess, "notes", {"markdown": md, "flushed": True})
                         if cues_out:
@@ -776,7 +915,42 @@ class _CopilotHandler(BaseHTTPRequestHandler):
                     self._send_json(200, {"sessionId": sid, "status": "stopped"})
                     return
 
+            if len(segments) in (4, 5) and segments[0] == "sessions" and segments[2] == "jobs":
+                sid = segments[1]
+                jid = segments[3]
+                with state.lock:
+                    sess = state.sessions.get(sid)
+                if not sess:
+                    self._send_json(404, {"error": f"Session '{sid}' not found"})
+                    return
+                if len(segments) == 4 and method == "GET":
+                    with state.lock:
+                        job = sess.jobs.get(jid)
+                    if not job:
+                        self._send_json(404, {"error": f"Job '{jid}' not found"})
+                        return
+                    self._send_json(200, job.to_dict())
+                    return
+                if len(segments) == 5 and segments[4] == "cancel" and method == "POST":
+                    self._read_body()
+                    job = state.cancel_batch_job(sess, jid)
+                    if not job:
+                        self._send_json(404, {"error": f"Job '{jid}' not found"})
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "jobId": job.job_id,
+                            "sessionId": sess.session_id,
+                            "status": job.status,
+                            "cancelled": True,
+                        },
+                    )
+                    return
+
             self._send_json(404, {"error": "Not found"})
+        except AudioValidationError as exc:
+            self._send_json(exc.status_code, {"error": exc.message})
         except BadRequestError as exc:
             self._send_json(400, {"error": str(exc)})
         except ProfileError as exc:
@@ -788,13 +962,15 @@ class _CopilotHandler(BaseHTTPRequestHandler):
 
     def _handle_sse(self, sess: DaemonSession) -> None:
         state: CopilotDaemonState = self.server.state  # type: ignore[attr-defined]
-        q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=128)
+        q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=256)
         with state.lock:
             sess.subscribers.append(q)
             snapshot_transcripts = list(sess.transcripts)
             snapshot_notes = "\n".join(sess.notes)
+            snapshot_recap = sess.recap_markdown
             snapshot_cues = list(sess.cues)
             snapshot_entities = list(sess.entities)
+            latest_job = list(sess.jobs.values())[-1].to_dict() if sess.jobs else None
 
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -805,12 +981,18 @@ class _CopilotHandler(BaseHTTPRequestHandler):
         try:
             init_frame = f"event: status\ndata: {json.dumps({'sessionId': sess.session_id, 'status': sess.status})}\n\n"
             self.wfile.write(init_frame.encode("utf-8"))
+            if latest_job is not None:
+                p_frame = f"event: progress\ndata: {json.dumps(latest_job, ensure_ascii=False)}\n\n"
+                self.wfile.write(p_frame.encode("utf-8"))
             if snapshot_transcripts:
                 t_frame = f"event: transcript\ndata: {json.dumps({'text': snapshot_transcripts[-1]}, ensure_ascii=False)}\n\n"
                 self.wfile.write(t_frame.encode("utf-8"))
             if snapshot_notes:
                 n_frame = f"event: notes\ndata: {json.dumps({'markdown': snapshot_notes}, ensure_ascii=False)}\n\n"
                 self.wfile.write(n_frame.encode("utf-8"))
+            if snapshot_recap:
+                r_frame = f"event: recap\ndata: {json.dumps({'markdown': snapshot_recap}, ensure_ascii=False)}\n\n"
+                self.wfile.write(r_frame.encode("utf-8"))
             if snapshot_cues:
                 c_frame = f"event: cues\ndata: {json.dumps({'cues': snapshot_cues}, ensure_ascii=False)}\n\n"
                 self.wfile.write(c_frame.encode("utf-8"))

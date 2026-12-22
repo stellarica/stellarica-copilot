@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ BATCH_JSON_SCHEMA = json.dumps(
         "type": "object",
         "properties": {
             "notes": {"type": "string"},
+            "rollingSummary": {"type": "string"},
             "cues": {
                 "type": "array",
                 "items": {
@@ -93,16 +95,22 @@ def parse_copilot_response(text: str) -> tuple[str, str]:
 
 
 def extract_structured_payload(raw_output: Any) -> dict[str, Any]:
-    """Extract {notes, cues, entities} from dict, JSON string, or Markdown output safely."""
+    """Extract {notes, cues, entities, rollingSummary} from dict, JSON string, or Markdown output safely."""
     if isinstance(raw_output, dict):
         notes = str(raw_output.get("notes", "")).strip()
+        rolling_summary = str(raw_output.get("rollingSummary", "")).strip()
         cues = raw_output.get("cues") if isinstance(raw_output.get("cues"), list) else []
         entities = raw_output.get("entities") if isinstance(raw_output.get("entities"), list) else []
-        return {"notes": notes, "cues": cues, "entities": entities}
+        return {
+            "notes": notes,
+            "cues": cues,
+            "entities": entities,
+            "rollingSummary": rolling_summary,
+        }
 
     text = str(raw_output or "").strip()
     if not text:
-        return {"notes": "", "cues": [], "entities": []}
+        return {"notes": "", "cues": [], "entities": [], "rollingSummary": ""}
 
     # Try direct or embedded JSON parse
     fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL | re.IGNORECASE)
@@ -113,9 +121,15 @@ def extract_structured_payload(raw_output: Any) -> dict[str, Any]:
             obj = json.loads(json_candidate[start:])
             if isinstance(obj, dict) and ("notes" in obj or "cues" in obj or "entities" in obj):
                 notes = str(obj.get("notes", "")).strip()
+                rolling_summary = str(obj.get("rollingSummary", "")).strip()
                 cues = obj.get("cues") if isinstance(obj.get("cues"), list) else []
                 entities = obj.get("entities") if isinstance(obj.get("entities"), list) else []
-                return {"notes": notes, "cues": cues, "entities": entities}
+                return {
+                    "notes": notes,
+                    "cues": cues,
+                    "entities": entities,
+                    "rollingSummary": rolling_summary,
+                }
         except json.JSONDecodeError:
             pass
 
@@ -128,7 +142,7 @@ def extract_structured_payload(raw_output: Any) -> dict[str, Any]:
             clean = line.strip().lstrip("-*•").strip()
             if clean and clean.lower() != "none":
                 cues.append({"category": "cue", "title": "Copilot Cue", "text": clean})
-    return {"notes": notes, "cues": cues, "entities": []}
+    return {"notes": notes, "cues": cues, "entities": [], "rollingSummary": ""}
 
 
 class AgyClient:
@@ -159,6 +173,8 @@ class AgyClient:
         model: str | None = None,
         timeout_s: float = 120.0,
         json_schema: str | None = None,
+        resume: bool = True,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         if not self.agy_bin:
             raise AgyUpstreamError(503, "agy CLI is not configured or not found.")
@@ -176,33 +192,61 @@ class AgyClient:
         ]
         if self.effort:
             cmd.extend(["--effort", self.effort])
-        if self.conversation_id:
+        if resume and self.conversation_id:
             cmd.extend(["--resume", self.conversation_id])
         if json_schema:
             cmd.extend(["--json-schema", json_schema])
         cmd.extend(["-p", prompt])
 
         with self._lock:
+            if cancel_event is not None and cancel_event.is_set():
+                raise AgyUpstreamError(499, "agy invocation cancelled")
             try:
-                res = subprocess.run(
+                proc = subprocess.Popen(
                     cmd,
                     cwd=str(self.cwd),
                     stdin=subprocess.DEVNULL,
-                    capture_output=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                     text=True,
-                    timeout=timeout_s,
-                    check=False,
                 )
-            except subprocess.TimeoutExpired as exc:
-                raise AgyUpstreamError(502, f"agy CLI timed out after {timeout_s}s") from exc
             except OSError as exc:
                 raise AgyUpstreamError(502, f"Failed to execute agy CLI: {exc}") from exc
 
-            if res.returncode != 0:
-                err = res.stderr.strip() or res.stdout.strip() or f"exit code {res.returncode}"
-                raise AgyUpstreamError(502, f"agy exited with code {res.returncode}: {err}")
+            deadline = time.monotonic() + timeout_s
+            stdout_str = ""
+            stderr_str = ""
+            try:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=1.0)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=1.0)
+                        raise AgyUpstreamError(499, "agy invocation cancelled")
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                        raise AgyUpstreamError(502, f"agy CLI timed out after {timeout_s}s")
+                    step = min(0.1, remaining) if cancel_event is not None else remaining
+                    try:
+                        stdout_str, stderr_str = proc.communicate(timeout=step)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
 
-            raw = res.stdout.strip()
+            if proc.returncode != 0:
+                err = stderr_str.strip() or stdout_str.strip() or f"exit code {proc.returncode}"
+                raise AgyUpstreamError(502, f"agy exited with code {proc.returncode}: {err}")
+
+            raw = stdout_str.strip()
             start = raw.find("{")
             if start == -1:
                 raise AgyUpstreamError(502, f"Unexpected non-JSON output from agy: {raw[:300]}")
@@ -213,7 +257,7 @@ class AgyClient:
             if not isinstance(data, dict):
                 raise AgyUpstreamError(502, "agy JSON output must be a JSON object")
 
-            if data.get("conversation_id"):
+            if resume and data.get("conversation_id"):
                 self.conversation_id = str(data["conversation_id"])
             usage = data.get("usage") or {}
             self.total_tokens += int(usage.get("output_tokens", 0))
@@ -226,30 +270,41 @@ class AgyClient:
         profile: dict[str, Any],
         lines: list[str],
         context_text: str = "",
+        rolling_summary: str = "",
+        resume: bool = True,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         chunk = "\n".join(lines).strip()
         if not chunk:
-            return {"notes": "", "cues": [], "entities": []}
+            return {"notes": "", "cues": [], "entities": [], "rollingSummary": rolling_summary}
 
         speakers = ", ".join(profile.get("speakerLabels") or ["[Me]", "[Other]"])
         sections = ", ".join(profile.get("outputSections") or ["Notes", "Cues"])
         entity_types = list(profile.get("entityTypes") or ["Concept"])
         ctx_block = f"\n=== CONTEXT ===\n{context_text}\n=== END CONTEXT ===\n" if context_text else ""
+        summary_block = (
+            f"\n=== ROLLING SUMMARY SO FAR ===\n{rolling_summary}\n=== END ROLLING SUMMARY ===\n"
+            if rolling_summary
+            else ""
+        )
 
         prompt = (
             f"You are an Adstratica live audio copilot using profile '{profile.get('name')}'.\n"
             f"Instructions: {profile.get('promptInstructions')}\n"
             f"Speaker labels: {speakers}. Output sections: {sections}. Entity types: {', '.join(entity_types)}.\n"
             "Do NOT invoke any tools or inspect files. Respond in the same language as the transcript.\n"
-            "Return valid JSON matching the schema with 'notes' (concise markdown), 'cues' (1-3 actionable recommendations), "
-            "and 'entities' (named concepts/NPCs/locations/items/tasks detected).\n"
-            f"{ctx_block}\n=== TRANSCRIPT BATCH ===\n{chunk}"
+            "Return valid JSON matching the schema with 'notes' (concise markdown capturing NEW developments), "
+            "'cues' (1-3 actionable recommendations), 'entities' (named concepts/NPCs/locations/items/tasks detected), "
+            "and 'rollingSummary' (updated cumulative 3-6 sentence summary of the recording so far).\n"
+            f"{ctx_block}{summary_block}\n=== TRANSCRIPT BATCH ===\n{chunk}"
         )
 
         data = self.invoke(
             prompt,
             model=str(profile.get("defaultModel") or self.model),
             json_schema=BATCH_JSON_SCHEMA,
+            resume=resume,
+            cancel_event=cancel_event,
         )
         payload_source = (
             data.get("structured_output")
@@ -289,20 +344,32 @@ class AgyClient:
         transcript_lines: list[str],
         notes_lines: list[str],
         context_text: str = "",
+        rolling_summary: str = "",
+        resume: bool = True,
+        cancel_event: threading.Event | None = None,
     ) -> str:
         sections = ", ".join(profile.get("outputSections") or ["Summary", "Key Points", "Next Steps"])
         transcript = "\n".join(transcript_lines)
+        if len(transcript) > 48000:
+            transcript = (
+                transcript[:24000]
+                + "\n\n[... middle transcript condensed into Notes & Rolling Summary ...]\n\n"
+                + transcript[-24000:]
+            )
         notes = "\n".join(notes_lines)
         ctx_block = f"Context:\n{context_text}\n\n" if context_text else ""
+        summary_block = f"Rolling Summary:\n{rolling_summary}\n\n" if rolling_summary else ""
         prompt = (
             f"Write a structured Markdown session recap for profile '{profile.get('name')}' "
             f"with sections ({sections}). Do not invoke tools.\n\n"
-            f"{ctx_block}Notes:\n{notes}\n\nTranscript:\n{transcript}\n"
+            f"{ctx_block}{summary_block}Notes:\n{notes}\n\nTranscript:\n{transcript}\n"
         )
         data = self.invoke(
             prompt,
             model=str(profile.get("recapModel") or self.recap_model),
             timeout_s=180.0,
+            resume=resume,
+            cancel_event=cancel_event,
         )
         reply = str(data.get("response", "")).strip()
         if not reply:

@@ -193,7 +193,10 @@ class WhisperServerManager:
                     )
                 payload = json.loads(resp.read().decode("utf-8", errors="replace"))
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+            try:
+                detail = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+            finally:
+                exc.close()
             raise WhisperUpstreamError(
                 exc.code, f"Whisper upstream returned {exc.code}: {detail}"
             ) from exc
