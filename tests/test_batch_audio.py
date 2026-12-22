@@ -16,6 +16,10 @@ from pathlib import Path
 from typing import Any
 
 COPILOT_ROOT = Path(__file__).resolve().parents[1]
+
+# These suites exercise agy-only behaviour; never reach the real `claude` fallback CLI on the host.
+# The fallback itself is covered by tests/test_llm_fallback.py with a mock claude.
+os.environ["ADSTRATICA_LLM_FALLBACK"] = "none"
 if str(COPILOT_ROOT) not in sys.path:
     sys.path.insert(0, str(COPILOT_ROOT))
 

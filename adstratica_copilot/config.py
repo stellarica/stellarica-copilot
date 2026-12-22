@@ -11,6 +11,14 @@ DEFAULT_WHISPER_MODEL = (
     Path.home() / ".local/share/ttrpg-copilot/models/ggml-large-v3-turbo-q5_0.bin"
 )
 DEFAULT_AGY_BIN = Path.home() / ".local/bin/agy"
+# Fallback LLM CLI used when agy fails (quota/RESOURCE_EXHAUSTED, crash, timeout, bad output).
+# Disable with ADSTRATICA_LLM_FALLBACK=none; override binary/model with ADSTRATICA_CLAUDE_BIN /
+# ADSTRATICA_CLAUDE_MODEL.
+DEFAULT_CLAUDE_BIN = Path.home() / ".local/bin/claude"
+CLAUDE_FALLBACK_CWD = Path.home() / ".cache" / "adstratica-copilot" / "claude"
+# After a quota/rate-limit style agy failure, skip agy for this long (seconds) and go straight to
+# the fallback. Override with ADSTRATICA_AGY_QUOTA_COOLDOWN_S.
+DEFAULT_AGY_QUOTA_COOLDOWN_S = 900.0
 DEFAULT_MODEL = "gemini-4-hydrogen-medium"
 DEFAULT_RECAP_MODEL = "gemini-4-neon-medium"
 DEFAULT_APP_PATTERNS = ["WEBRTC VoiceEngine", "Discord", "vesktop"]
