@@ -74,16 +74,6 @@ for kind, text in StreamingClient().stream("Why?", system="Be brief."):   # stre
 | `COPILOT_LLM_FALLBACK=none` | Never fall back to `claude` |
 | `COPILOT_AGY_QUOTA_COOLDOWN_S` | Seconds to skip a CLI after a quota error (900) |
 
-The old `ADSTRATICA_*` names still work.
-
-## Moving the other projects over
-
-- **adstratica**: existing endpoints, events, port and token file are unchanged, so its server can talk to
-  this daemon. It also runs `python -m adstratica_copilot.batch_audio` directly and packages
-  `services/copilot` in releases; those paths would have to change to `stellarica_copilot`.
-- **uma-coach-overlay**: `uma_coach/llm.py` matches `stellarica_copilot.llm_cli`, and its `EventHub`
-  matches `stellarica_copilot.events`.
-
 ## Test
 
 ```sh
