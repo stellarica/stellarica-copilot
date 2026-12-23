@@ -1,0 +1,14 @@
+# systemctl --user enable --now stellarica-copilot
+# Uses port 8765, like adstratica-copilot.service: run one or the other.
+[Unit]
+Description=Stellarica live audio copilot
+After=pipewire.service
+
+[Service]
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+ExecStart=%h/.local/bin/stellarica-copilot --daemon
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

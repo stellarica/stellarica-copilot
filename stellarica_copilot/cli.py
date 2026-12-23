@@ -101,7 +101,7 @@ class ConsolePrinter:
 
 
 class GeminiCopilot:
-    """Legacy CLI Gemini 4 Hydrogen session controller via /home/prime/.local/bin/agy."""
+    """Legacy CLI Gemini 4 Hydrogen session controller."""
 
     def __init__(
         self,
@@ -113,7 +113,7 @@ class GeminiCopilot:
         printer: ConsolePrinter,
         effort: str | None = None,
     ) -> None:
-        self.client = AgyClient(agy_bin=agy_bin, model=model, effort=effort, cwd=campaign_dir)
+        self.client = AgyClient(agy_bin=agy_bin, model=model, effort=effort)
         self.campaign_dir = campaign_dir
         self.session_dir = session_dir
         self.campaign_context = campaign_context
@@ -267,8 +267,8 @@ def run_self_check(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="ttrpg-copilot",
-        description="Live TTRPG & Adstratica audio copilot using PipeWire, whisper-cpp (GPU), and Gemini (agy).",
+        prog="stellarica-copilot",
+        description="Live audio copilot using PipeWire, whisper-cpp (GPU), and Gemini (agy).",
     )
     parser.add_argument(
         "--daemon",
@@ -389,7 +389,7 @@ def run_daemon_mode(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGTERM, handle_sig)
 
     print(
-        f"[Adstratica Copilot Daemon] Listening on http://{runner.host}:{runner.actual_port} "
+        f"[Copilot daemon] Listening on http://{runner.host}:{runner.actual_port} "
         f"(token={runner.token_path})",
         flush=True,
     )

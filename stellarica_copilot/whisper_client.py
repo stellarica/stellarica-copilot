@@ -13,6 +13,7 @@ import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
+from typing import Any
 
 from .config import DEFAULT_WHISPER_MODEL
 
@@ -73,7 +74,9 @@ class WhisperServerManager:
         port: int | None = None,
         threads: int = 4,
         external_url: str | None = None,
+        request_timeout_s: float = 60.0,
     ) -> None:
+        self.request_timeout_s = request_timeout_s  # raise it where whisper runs on a CPU
         self.model_path = model_path
         self.language = language
         self.host = host
@@ -163,16 +166,31 @@ class WhisperServerManager:
             self.stderr_tail.append(line.rstrip())
 
     def ensure_started(self) -> None:
-        if not self._started:
+        crashed = self.proc is not None and self.proc.poll() is not None
+        if not self._started or crashed:
             self.start()
 
     def transcribe_wav(self, wav_bytes: bytes, language: str | None = None) -> str:
+        return str(self._infer(wav_bytes, language, "json").get("text", "")).strip()
+
+    def transcribe_segments(
+        self, wav_bytes: bytes, language: str | None = None
+    ) -> tuple[list[tuple[float, float, str]], str]:
+        """Return ([(start_sec, end_sec, text)], detected language)."""
+        payload = self._infer(wav_bytes, language, "verbose_json")
+        segments = [
+            (float(s.get("start") or 0), float(s.get("end") or 0), " ".join(str(s.get("text") or "").split()))
+            for s in payload.get("segments") or []
+        ]
+        return segments, str(payload.get("detected_language") or payload.get("language") or "")
+
+    def _infer(self, wav_bytes: bytes, language: str | None, response_format: str) -> dict[str, Any]:
         self.ensure_started()
         lang = language or self.language
         body, content_type = build_multipart_form(
             fields={
                 "temperature": "0.0",
-                "response_format": "json",
+                "response_format": response_format,
                 "language": lang,
             },
             file_field="file",
@@ -186,7 +204,7 @@ class WhisperServerManager:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=60.0) as resp:
+            with urllib.request.urlopen(req, timeout=self.request_timeout_s) as resp:
                 if resp.status >= 400:
                     raise WhisperUpstreamError(
                         resp.status, f"Whisper server returned HTTP {resp.status}"
@@ -203,7 +221,9 @@ class WhisperServerManager:
         except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
             raise WhisperUpstreamError(502, f"Whisper request failed: {exc}") from exc
 
-        return str(payload.get("text", "")).strip()
+        if not isinstance(payload, dict):
+            raise WhisperUpstreamError(502, "Whisper returned an unexpected reply")
+        return payload
 
     def stop(self) -> None:
         if self.proc:

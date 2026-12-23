@@ -1,4 +1,4 @@
-"""LLM client integrating /home/prime/.local/bin/agy (Gemini 4 Hydrogen / Neon).
+"""LLM client for the `agy` CLI (Gemini 4 Hydrogen / Neon).
 
 If agy fails for any reason (quota / RESOURCE_EXHAUSTED, crash, timeout, invalid or empty output),
 the same prompt is retried through the `claude` CLI (Claude Code, print mode, no tools) and the
@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -19,13 +18,15 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .config import (
-    CLAUDE_FALLBACK_CWD,
-    DEFAULT_AGY_BIN,
-    DEFAULT_AGY_QUOTA_COOLDOWN_S,
-    DEFAULT_CLAUDE_BIN,
-    DEFAULT_MODEL,
-    DEFAULT_RECAP_MODEL,
+from .config import DEFAULT_MODEL, DEFAULT_RECAP_MODEL, env
+from .llm_cli import (
+    AGY_LOCKDOWN,
+    CLAUDE_LOCKDOWN,
+    COOLDOWN,
+    find_binary,
+    is_quota_error,
+    quota_cooldown_s,
+    work_dir,
 )
 
 BATCH_JSON_SCHEMA = json.dumps(
@@ -66,7 +67,7 @@ BATCH_JSON_SCHEMA = json.dumps(
 
 
 class AgyUpstreamError(RuntimeError):
-    """Raised when /home/prime/.local/bin/agy is missing, fails, times out, or returns invalid JSON."""
+    """Raised when agy is missing, fails, times out, or returns invalid JSON."""
 
     def __init__(self, status_code: int, message: str) -> None:
         super().__init__(message)
@@ -76,45 +77,17 @@ class AgyUpstreamError(RuntimeError):
 
 _FALLBACK_DISABLED_VALUES = frozenset({"0", "none", "off", "false", "no", "disabled"})
 
-QUOTA_ERROR_RE = re.compile(
-    r"RESOURCE[_ ]?EXHAUSTED|RESOURCE[_ ]?FAILURE|quota|rate[ _-]?limit|too many requests|"
-    r"\b429\b|out of (?:tokens|credits)|credits? (?:exhausted|depleted)|usage limit|limit (?:reached|exceeded)",
-    re.IGNORECASE,
-)
-
-# agy quotas are account-wide, so the cooldown is shared by every client/session in the process.
-_agy_cooldown_lock = threading.Lock()
-_agy_cooldown_until = 0.0
-
-
-def is_quota_error(message: str) -> bool:
-    return bool(QUOTA_ERROR_RE.search(message or ""))
-
-
-def _agy_quota_cooldown_s() -> float:
-    raw = os.environ.get("ADSTRATICA_AGY_QUOTA_COOLDOWN_S", "").strip()
-    try:
-        return max(0.0, float(raw)) if raw else DEFAULT_AGY_QUOTA_COOLDOWN_S
-    except ValueError:
-        return DEFAULT_AGY_QUOTA_COOLDOWN_S
-
 
 def start_agy_cooldown(seconds: float | None = None) -> None:
-    global _agy_cooldown_until
-    duration = _agy_quota_cooldown_s() if seconds is None else max(0.0, seconds)
-    with _agy_cooldown_lock:
-        _agy_cooldown_until = max(_agy_cooldown_until, time.monotonic() + duration)
+    COOLDOWN.start("agy", seconds)
 
 
 def reset_agy_cooldown() -> None:
-    global _agy_cooldown_until
-    with _agy_cooldown_lock:
-        _agy_cooldown_until = 0.0
+    COOLDOWN.clear()
 
 
 def agy_cooldown_remaining() -> float:
-    with _agy_cooldown_lock:
-        return max(0.0, _agy_cooldown_until - time.monotonic())
+    return COOLDOWN.remaining("agy")
 
 
 def resolve_claude_bin(override: str | None = None) -> str | None:
@@ -122,19 +95,16 @@ def resolve_claude_bin(override: str | None = None) -> str | None:
     if override is not None:
         trimmed = override.strip()
         return trimmed or None
-    mode = os.environ.get("ADSTRATICA_LLM_FALLBACK", "claude").strip().lower()
-    if mode in _FALLBACK_DISABLED_VALUES:
+    if (env("LLM_FALLBACK") or "claude").strip().lower() in _FALLBACK_DISABLED_VALUES:
         return None
-    env_bin = os.environ.get("ADSTRATICA_CLAUDE_BIN")
+    env_bin = env("CLAUDE_BIN")
     if env_bin is not None:
         return env_bin.strip() or None
-    if DEFAULT_CLAUDE_BIN.is_file():
-        return str(DEFAULT_CLAUDE_BIN)
-    return shutil.which("claude")
+    return find_binary("claude")
 
 
 def _log(message: str) -> None:
-    sys.stderr.write(f"[Adstratica Copilot] {message}\n")
+    sys.stderr.write(f"[copilot] {message}\n")
     sys.stderr.flush()
 
 
@@ -205,15 +175,7 @@ def resolve_agy_bin(override: str | None = None) -> str | None:
     if override is not None:
         trimmed = override.strip()
         return trimmed or None
-    env_agy = os.environ.get("ADSTRATICA_AGY_BIN")
-    if env_agy is not None and env_agy.strip():
-        return env_agy.strip()
-    if DEFAULT_AGY_BIN.is_file():
-        return str(DEFAULT_AGY_BIN)
-    host_agy = Path("/home/prime/.local/bin/agy")
-    if host_agy.is_file():
-        return str(host_agy)
-    return shutil.which("agy")
+    return find_binary("agy")
 
 
 def parse_copilot_response(text: str) -> tuple[str, str]:
@@ -291,7 +253,7 @@ def extract_structured_payload(raw_output: Any) -> dict[str, Any]:
 
 
 class AgyClient:
-    """Invokes /home/prime/.local/bin/agy with --output-format json and --resume support."""
+    """Invokes agy with --output-format json and --resume support."""
 
     def __init__(
         self,
@@ -299,7 +261,6 @@ class AgyClient:
         model: str = DEFAULT_MODEL,
         recap_model: str = DEFAULT_RECAP_MODEL,
         effort: str | None = None,
-        cwd: Path | None = None,
         claude_bin: str | None = None,
         claude_model: str | None = None,
     ) -> None:
@@ -307,10 +268,9 @@ class AgyClient:
         self.model = model
         self.recap_model = recap_model
         self.effort = effort
-        self.cwd = cwd or Path.cwd()
-        # None -> resolved at call time from ADSTRATICA_LLM_FALLBACK / ADSTRATICA_CLAUDE_BIN / PATH
+        # None -> resolved at call time from COPILOT_LLM_FALLBACK / COPILOT_CLAUDE_BIN / PATH
         self._claude_bin_override = claude_bin
-        self.claude_model = claude_model or (os.environ.get("ADSTRATICA_CLAUDE_MODEL") or "").strip() or None
+        self.claude_model = claude_model or (env("CLAUDE_MODEL") or "").strip() or None
         self.conversation_id: str | None = None
         self.claude_session_id: str | None = None
         self.last_provider: str | None = None
@@ -371,7 +331,7 @@ class AgyClient:
                     if is_quota_error(exc.message):
                         start_agy_cooldown()
                         _log(
-                            f"agy quota/rate-limit error; skipping agy for {int(_agy_quota_cooldown_s())}s: "
+                            f"agy quota/rate-limit error; skipping agy for {int(quota_cooldown_s())}s: "
                             f"{_short(exc.message)}"
                         )
 
@@ -422,7 +382,7 @@ class AgyClient:
             model or self.model,
             "--output-format",
             "json",
-            "--disable-slash-commands",
+            *AGY_LOCKDOWN,
         ]
         if self.effort:
             cmd.extend(["--effort", self.effort])
@@ -433,7 +393,7 @@ class AgyClient:
         cmd.extend(["-p", prompt])
 
         returncode, stdout_str, stderr_str = _run_cli(
-            cmd, name="agy", cwd=self.cwd, timeout_s=timeout_s, cancel_event=cancel_event
+            cmd, name="agy", cwd=work_dir(), timeout_s=timeout_s, cancel_event=cancel_event
         )
         if returncode != 0:
             err = stderr_str.strip() or stdout_str.strip() or f"exit code {returncode}"
@@ -484,12 +444,7 @@ class AgyClient:
             "-p",
             "--output-format",
             "json",
-            "--tools",
-            "",
-            "--strict-mcp-config",
-            "--disable-slash-commands",
-            "--setting-sources",
-            "",
+            *CLAUDE_LOCKDOWN,
         ]
         if self.claude_model:
             cmd.extend(["--model", self.claude_model])
@@ -498,16 +453,10 @@ class AgyClient:
         if json_schema:
             cmd.extend(["--json-schema", json_schema])
 
-        try:
-            CLAUDE_FALLBACK_CWD.mkdir(parents=True, exist_ok=True, mode=0o700)
-            claude_cwd = CLAUDE_FALLBACK_CWD
-        except OSError:
-            claude_cwd = self.cwd
-
         returncode, stdout_str, stderr_str = _run_cli(
             cmd,
             name="claude",
-            cwd=claude_cwd,
+            cwd=work_dir(),
             timeout_s=timeout_s,
             cancel_event=cancel_event,
             stdin_text=prompt,
@@ -566,7 +515,7 @@ class AgyClient:
         )
 
         prompt = (
-            f"You are an Adstratica live audio copilot using profile '{profile.get('name')}'.\n"
+            f"You are a live audio copilot using profile '{profile.get('name')}'.\n"
             f"Instructions: {profile.get('promptInstructions')}\n"
             f"Speaker labels: {speakers}. Output sections: {sections}. Entity types: {', '.join(entity_types)}.\n"
             "Do NOT invoke any tools or inspect files. Respond in the same language as the transcript.\n"

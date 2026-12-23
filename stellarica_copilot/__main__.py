@@ -1,4 +1,4 @@
-"""Module entrypoint for `python3 -m adstratica_copilot`."""
+"""Module entrypoint for `python3 -m stellarica_copilot`."""
 
 from __future__ import annotations
 

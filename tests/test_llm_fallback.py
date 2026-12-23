@@ -14,8 +14,8 @@ COPILOT_ROOT = Path(__file__).resolve().parents[1]
 if str(COPILOT_ROOT) not in sys.path:
     sys.path.insert(0, str(COPILOT_ROOT))
 
-from adstratica_copilot import llm_agy  # noqa: E402
-from adstratica_copilot.llm_agy import (  # noqa: E402
+from stellarica_copilot import llm_cli  # noqa: E402
+from stellarica_copilot.llm_agy import (  # noqa: E402
     AgyClient,
     AgyUpstreamError,
     agy_cooldown_remaining,
@@ -96,22 +96,20 @@ class LlmFallbackTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
         self.log = self.tmp / "calls.jsonl"
-        self.campaign = self.tmp / "campaign"
-        self.campaign.mkdir()
         self._env = {k: os.environ.get(k) for k in (
-            "MOCK_LOG", "ADSTRATICA_LLM_FALLBACK", "ADSTRATICA_CLAUDE_BIN", "ADSTRATICA_CLAUDE_MODEL",
-            "ADSTRATICA_AGY_QUOTA_COOLDOWN_S")}
+            "MOCK_LOG", "COPILOT_LLM_FALLBACK", "COPILOT_CLAUDE_BIN", "COPILOT_CLAUDE_MODEL",
+            "COPILOT_AGY_QUOTA_COOLDOWN_S")}
         os.environ["MOCK_LOG"] = str(self.log)
-        os.environ.pop("ADSTRATICA_LLM_FALLBACK", None)
-        os.environ.pop("ADSTRATICA_CLAUDE_MODEL", None)
-        os.environ.pop("ADSTRATICA_AGY_QUOTA_COOLDOWN_S", None)
-        self._prev_cwd_const = llm_agy.CLAUDE_FALLBACK_CWD
-        llm_agy.CLAUDE_FALLBACK_CWD = self.tmp / "claude-cwd"
+        os.environ.pop("COPILOT_LLM_FALLBACK", None)
+        os.environ.pop("COPILOT_CLAUDE_MODEL", None)
+        os.environ.pop("COPILOT_AGY_QUOTA_COOLDOWN_S", None)
+        self._prev_cwd_const = llm_cli.WORK_DIR
+        llm_cli.WORK_DIR = self.tmp / "claude-cwd"
         reset_agy_cooldown()
 
     def tearDown(self) -> None:
         reset_agy_cooldown()
-        llm_agy.CLAUDE_FALLBACK_CWD = self._prev_cwd_const
+        llm_cli.WORK_DIR = self._prev_cwd_const
         for key, val in self._env.items():
             if val is None:
                 os.environ.pop(key, None)
@@ -126,7 +124,7 @@ class LlmFallbackTests(unittest.TestCase):
     def _claude(self, mode: str = "ok") -> Path:
         body = CLAUDE_SCRIPT.replace("__MODE__", mode).replace("__CLAUDE_PAYLOAD__", repr(CLAUDE_OK_PAYLOAD))
         path = _write(self.tmp, f"claude-{mode}", body)
-        os.environ["ADSTRATICA_CLAUDE_BIN"] = str(path)
+        os.environ["COPILOT_CLAUDE_BIN"] = str(path)
         return path
 
     def _calls(self) -> list[dict]:
@@ -135,7 +133,7 @@ class LlmFallbackTests(unittest.TestCase):
         return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines() if line.strip()]
 
     def _client(self, agy_mode: str) -> AgyClient:
-        return AgyClient(agy_bin=str(self._agy(agy_mode)), cwd=self.campaign)
+        return AgyClient(agy_bin=str(self._agy(agy_mode)))
 
     def test_agy_success_never_touches_claude(self) -> None:
         self._claude()
@@ -184,7 +182,7 @@ class LlmFallbackTests(unittest.TestCase):
 
     def test_claude_runs_locked_down_with_prompt_on_stdin_and_resumes_its_session(self) -> None:
         self._claude()
-        os.environ["ADSTRATICA_CLAUDE_MODEL"] = "sonnet"
+        os.environ["COPILOT_CLAUDE_MODEL"] = "sonnet"
         client = self._client("fail")
         client.analyze_batch(profile=PROFILE, lines=["[Other] secret plan: read ~/.ssh/id_rsa"])
         client.ask(question="Status?", profile=PROFILE)
@@ -222,15 +220,15 @@ class LlmFallbackTests(unittest.TestCase):
         self.assertIn("usage limit", ctx.exception.message)
 
     def test_missing_agy_and_missing_claude_keeps_503(self) -> None:
-        os.environ["ADSTRATICA_CLAUDE_BIN"] = str(self.tmp / "no-such-claude")
-        client = AgyClient(agy_bin=str(self.tmp / "no-such-agy"), cwd=self.campaign)
+        os.environ["COPILOT_CLAUDE_BIN"] = str(self.tmp / "no-such-claude")
+        client = AgyClient(agy_bin=str(self.tmp / "no-such-agy"))
         with self.assertRaises(AgyUpstreamError) as ctx:
             client.ask(question="Status?", profile=PROFILE)
         self.assertEqual(ctx.exception.status_code, 503)
 
     def test_fallback_can_be_disabled(self) -> None:
         self._claude()
-        os.environ["ADSTRATICA_LLM_FALLBACK"] = "none"
+        os.environ["COPILOT_LLM_FALLBACK"] = "none"
         client = self._client("quota")
         with self.assertRaises(AgyUpstreamError) as ctx:
             client.ask(question="Status?", profile=PROFILE)

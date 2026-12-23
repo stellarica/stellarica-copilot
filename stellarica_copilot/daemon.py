@@ -1,4 +1,4 @@
-"""Authenticated 127.0.0.1 REST/SSE HTTP daemon for Adstratica Live Audio Copilot."""
+"""Authenticated 127.0.0.1 REST/SSE HTTP daemon for the live audio copilot."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ import secrets
 import shutil
 import tempfile
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -27,13 +26,9 @@ from .audio import (
     rms_s16le,
 )
 from .batch_audio import (
-    MAX_CHUNK_SECONDS,
-    AudioProbeInfo,
-    AudioValidationError,
     BatchAudioJob,
     execute_batch_audio_job,
     merge_analysis_into_lists,
-    probe_audio_file,
 )
 from .config import (
     CHANNELS,
@@ -45,18 +40,30 @@ from .config import (
     DISCORD_NODE_NAME,
     QUEUE_MAXSIZE,
     SAMPLE_RATE,
+    env,
     is_hallucination,
     resolve_daemon_host,
     resolve_daemon_port,
     resolve_whisper_url,
 )
-from .llm_agy import AgyClient, AgyUpstreamError
+from .events import EventHub, sse_frame
+from .llm_agy import AgyClient, AgyUpstreamError, resolve_claude_bin
+from .llm_cli import Cancelled, LLMError, StreamingClient
+from .media import MAX_CHUNK_SECONDS, AudioProbeInfo, AudioValidationError, probe_audio_file
 from .profiles import ProfileError, ProfileStore
 from .token_auth import ensure_token, verify_bearer_header
 from .whisper_client import WhisperServerManager, WhisperUpstreamError
 
 MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024
 MAX_BATCH_AUDIO_UPLOAD_BYTES = 500 * 1024 * 1024
+
+
+def streaming_client() -> StreamingClient:
+    claude_model = (env("CLAUDE_MODEL") or "").strip()
+    return StreamingClient(
+        ("agy", "claude") if resolve_claude_bin() else ("agy",),
+        {"claude": claude_model} if claude_model else {},
+    )
 
 
 class BadRequestError(ValueError):
@@ -100,8 +107,9 @@ class DaemonSession:
     cues: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     entities: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     jobs: dict[str, BatchAudioJob] = dataclasses.field(default_factory=dict)
-    subscribers: list[queue.Queue[dict[str, Any] | None]] = dataclasses.field(default_factory=list)
+    hub: EventHub = dataclasses.field(default_factory=EventHub)
     agy_client: AgyClient = dataclasses.field(default_factory=AgyClient)
+    live_client: StreamingClient = dataclasses.field(default_factory=streaming_client)
     audio_deque: collections.deque[_AudioQueueItem] = dataclasses.field(
         default_factory=lambda: collections.deque(maxlen=QUEUE_MAXSIZE)
     )
@@ -131,20 +139,7 @@ class CopilotDaemonState:
         self.audio_files_written = 0  # Strict invariant: 0 in daemon/streaming mode
 
     def emit(self, sess: DaemonSession, event_name: str, data: Any) -> None:
-        payload = {"event": event_name, "data": data}
-        with self.lock:
-            subs = list(sess.subscribers)
-        dead: list[queue.Queue[dict[str, Any] | None]] = []
-        for q in subs:
-            try:
-                q.put_nowait(payload)
-            except queue.Full:
-                dead.append(q)
-        if dead:
-            with self.lock:
-                for q in dead:
-                    if q in sess.subscribers:
-                        sess.subscribers.remove(q)
+        sess.hub.emit(event_name, data)
 
     def ensure_worker(self, sess: DaemonSession) -> None:
         with self.lock:
@@ -317,6 +312,45 @@ class CopilotDaemonState:
         worker.start()
         return job, probe
 
+    def start_streaming_ask(
+        self, sess: DaemonSession, question: str, profile: dict[str, Any], context_text: str, transcripts: list[str]
+    ) -> str:
+        """Answer over SSE: `ask_delta` events, then the usual `ask`. A newer question replaces this one."""
+        ask_id = f"ask_{secrets.token_hex(6)}"
+        system = (
+            f"You are a concise live copilot ({profile.get('name')}). Do not invoke tools. "
+            f"{profile.get('promptInstructions') or ''}"
+        ).strip()
+        recent = "\n".join(transcripts[-12:])
+        message = "\n\n".join(filter(None, (
+            f"Context:\n{context_text}" if context_text else "",
+            f"Recent transcript:\n{recent}" if recent else "",
+            f"Question: {question}",
+        )))
+        sess.live_client.models["agy"] = str(profile.get("defaultModel") or "")
+        stream = sess.live_client.stream(message, system=system)
+
+        def run() -> None:
+            text = ""
+            try:
+                for kind, chunk in stream:
+                    if kind == "delta":
+                        text += chunk
+                        self.emit(sess, "ask_delta", {"askId": ask_id, "delta": chunk})
+                    elif kind == "reset":
+                        text = ""
+                        self.emit(sess, "ask_delta", {"askId": ask_id, "reset": True})
+                    elif kind == "done":
+                        text = text or chunk
+                self.emit(sess, "ask", {"askId": ask_id, "question": question, "answer": text.strip()})
+            except Cancelled:
+                self.emit(sess, "ask", {"askId": ask_id, "question": question, "cancelled": True})
+            except LLMError as exc:
+                self.emit(sess, "error", {"askId": ask_id, "message": str(exc), "statusCode": 502})
+
+        threading.Thread(target=run, name=ask_id, daemon=True).start()
+        return ask_id
+
     def cancel_batch_job(self, sess: DaemonSession, job_id: str) -> BatchAudioJob | None:
         with self.lock:
             job = sess.jobs.get(job_id)
@@ -333,6 +367,7 @@ class CopilotDaemonState:
                 active_jobs = list(sess.jobs.values())
             for job in active_jobs:
                 job.cancel()
+            sess.live_client.cancel()
             if sess.capture_stop_event is not None:
                 sess.capture_stop_event.set()
             queued_items: list[_AudioQueueItem] = []
@@ -354,12 +389,7 @@ class CopilotDaemonState:
                 sess.capture_linker.join(timeout=2.0)
             if not already_stopped:
                 self.emit(sess, "status", {"sessionId": sess.session_id, "status": "stopped"})
-            with self.lock:
-                for sub in list(sess.subscribers):
-                    try:
-                        sub.put_nowait(None)
-                    except queue.Full:
-                        pass
+            sess.hub.close()
 
     def stop_all_sessions(self) -> None:
         with self.lock:
@@ -427,7 +457,7 @@ class _CopilotHandler(BaseHTTPRequestHandler):
         if cl > MAX_BATCH_AUDIO_UPLOAD_BYTES:
             raise ProfileError(413, "Audio upload exceeds 500 MiB limit")
 
-        fd, raw_tmp = tempfile.mkstemp(prefix="adstratica-daemon-upload-", suffix=suffix)
+        fd, raw_tmp = tempfile.mkstemp(prefix="stellarica-copilot-upload-", suffix=suffix)
         tmp_path = Path(raw_tmp)
         try:
             os.chmod(tmp_path, 0o600)
@@ -478,7 +508,7 @@ class _CopilotHandler(BaseHTTPRequestHandler):
                     200,
                     {
                         "status": "OK",
-                        "service": "adstratica-copilot",
+                        "service": "stellarica-copilot",
                         "version": __version__,
                         "audioFilesWritten": state.audio_files_written,
                         "activeSessions": active_count,
@@ -584,7 +614,7 @@ class _CopilotHandler(BaseHTTPRequestHandler):
 
                         discord_props = (
                             f'{{ node.name="{DISCORD_NODE_NAME}" '
-                            'node.description="Adstratica Copilot Discord Capture" }'
+                            'node.description="Copilot Discord Capture" }'
                         )
                         discord_cmd = [
                             "pw-record",
@@ -864,6 +894,14 @@ class _CopilotHandler(BaseHTTPRequestHandler):
                         profile = state.profile_store.get_profile(sess.profile_id) or {}
                         transcripts = list(sess.transcripts)
                         combined_ctx = "\n\n".join([c for c in (sess.context_text, extra_ctx) if c])
+                        is_active = sess.status == "active"
+                    if isinstance(body, dict) and body.get("stream") is True:
+                        if not is_active:
+                            self._send_json(409, {"error": "Session is not active"})
+                            return
+                        ask_id = state.start_streaming_ask(sess, question, profile, combined_ctx, transcripts)
+                        self._send_json(202, {"askId": ask_id, "question": question})
+                        return
                     try:
                         answer = sess.agy_client.ask(
                             question=question,
@@ -962,9 +1000,8 @@ class _CopilotHandler(BaseHTTPRequestHandler):
 
     def _handle_sse(self, sess: DaemonSession) -> None:
         state: CopilotDaemonState = self.server.state  # type: ignore[attr-defined]
-        q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=256)
         with state.lock:
-            sess.subscribers.append(q)
+            q = sess.hub.subscribe()
             snapshot_transcripts = list(sess.transcripts)
             snapshot_notes = "\n".join(sess.notes)
             snapshot_recap = sess.recap_markdown
@@ -1013,15 +1050,12 @@ class _CopilotHandler(BaseHTTPRequestHandler):
                     continue
                 if item is None:
                     break
-                frame = f"event: {item['event']}\ndata: {json.dumps(item['data'], ensure_ascii=False)}\n\n"
-                self.wfile.write(frame.encode("utf-8"))
+                self.wfile.write(sse_frame(*item))
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:
-            with state.lock:
-                if q in sess.subscribers:
-                    sess.subscribers.remove(q)
+            sess.hub.unsubscribe(q)
 
 
 class CopilotDaemonRunner:

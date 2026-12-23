@@ -19,24 +19,24 @@ COPILOT_ROOT = Path(__file__).resolve().parents[1]
 
 # These suites exercise agy-only behaviour; never reach the real `claude` fallback CLI on the host.
 # The fallback itself is covered by tests/test_llm_fallback.py with a mock claude.
-os.environ["ADSTRATICA_LLM_FALLBACK"] = "none"
+os.environ["COPILOT_LLM_FALLBACK"] = "none"
 if str(COPILOT_ROOT) not in sys.path:
     sys.path.insert(0, str(COPILOT_ROOT))
 
-from adstratica_copilot.batch_audio import (
+from stellarica_copilot.media import probe_audio_file
+from stellarica_copilot.batch_audio import (
     MAX_CHUNK_SECONDS,
     AudioValidationError,
     BatchAudioJob,
     execute_batch_audio_job,
     format_hms,
     plan_silence_aware_chunks,
-    probe_audio_file,
 )
-from adstratica_copilot.config import DEFAULT_AGY_BIN, DEFAULT_WHISPER_MODEL
-from adstratica_copilot.daemon import CopilotDaemonRunner
-from adstratica_copilot.llm_agy import AgyClient
-from adstratica_copilot.profiles import BUILTIN_BY_ID
-from adstratica_copilot.whisper_client import WhisperServerManager
+from stellarica_copilot.config import DEFAULT_AGY_BIN, DEFAULT_WHISPER_MODEL
+from stellarica_copilot.daemon import CopilotDaemonRunner
+from stellarica_copilot.llm_agy import AgyClient
+from stellarica_copilot.profiles import BUILTIN_BY_ID
+from stellarica_copilot.whisper_client import WhisperServerManager
 
 from test_copilot_daemon import _MockWhisperServer, _http_req
 
@@ -134,7 +134,7 @@ def _write_recording_mock_agy(directory: Path, *, mode: str = "ok", delay_s: flo
 
 def _list_copilot_batch_temp_dirs() -> set[str]:
     tmp_root = Path(tempfile.gettempdir())
-    return {p.name for p in tmp_root.glob("adstratica-copilot-batch-*")}
+    return {p.name for p in tmp_root.glob("stellarica-copilot-batch-*")}
 
 
 def _can_run_live_agy() -> bool:
@@ -355,7 +355,7 @@ class BatchAudioPipelineTests(unittest.TestCase):
             d = Path(tmp)
             tok_path = d / "token"
             agy_ok, _ = _write_recording_mock_agy(d, mode="ok")
-            os.environ["ADSTRATICA_AGY_BIN"] = str(agy_ok)
+            os.environ["COPILOT_AGY_BIN"] = str(agy_ok)
 
             runner = CopilotDaemonRunner(
                 host="127.0.0.1",
@@ -421,7 +421,7 @@ class BatchAudioPipelineTests(unittest.TestCase):
                 # 3. Cancel mid-flight when Whisper is slow -> status cancelled + source deleted
                 whisper.state["delay"] = 0.6
                 cancel_wav = _ffmpeg_generate_tone_segments(
-                    Path(tempfile.gettempdir()) / f"adstratica-cancel-test-{os.getpid()}.wav",
+                    Path(tempfile.gettempdir()) / f"copilot-cancel-test-{os.getpid()}.wav",
                     codec_args=["-c:a", "pcm_s16le"],
                     segments=[(1.2, 0.8), (1.2, 0.8), (1.2, 0.0)],
                 )
@@ -459,7 +459,7 @@ class BatchAudioPipelineTests(unittest.TestCase):
                 err_sid = err_sess["sessionId"]
                 whisper.state["force_status"] = 503
                 fail_wav = _ffmpeg_generate_tone_segments(
-                    Path(tempfile.gettempdir()) / f"adstratica-fail-test-{os.getpid()}.wav",
+                    Path(tempfile.gettempdir()) / f"copilot-fail-test-{os.getpid()}.wav",
                     codec_args=["-c:a", "pcm_s16le"],
                     segments=[(1.0, 0.0)],
                 )
@@ -491,7 +491,7 @@ class BatchAudioPipelineTests(unittest.TestCase):
                     self.assertEqual(runner.state.sessions[err_sid].transcripts, [])
                     self.assertEqual(runner.state.sessions[err_sid].notes, [])
             finally:
-                os.environ.pop("ADSTRATICA_AGY_BIN", None)
+                os.environ.pop("COPILOT_AGY_BIN", None)
                 runner.stop()
 
         after_temp_dirs = _list_copilot_batch_temp_dirs()

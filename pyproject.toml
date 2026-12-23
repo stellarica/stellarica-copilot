@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stellarica-copilot"
+description = "Live audio copilot: whisper transcription plus notes and answers from the agy/claude CLIs"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+dynamic = ["version"]
+
+[project.scripts]
+stellarica-copilot = "stellarica_copilot.cli:main"
+
+[tool.setuptools]
+packages = ["stellarica_copilot"]
+
+[tool.setuptools.dynamic]
+version = { attr = "stellarica_copilot.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

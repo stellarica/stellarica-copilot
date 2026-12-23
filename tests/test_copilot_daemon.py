@@ -1,4 +1,4 @@
-"""Unit and daemon integration tests for adstratica_copilot (Python 3.14 stdlib only)."""
+"""Unit and daemon integration tests for stellarica_copilot (Python 3.14 stdlib only)."""
 
 from __future__ import annotations
 
@@ -28,15 +28,15 @@ COPILOT_ROOT = Path(__file__).resolve().parents[1]
 
 # These suites exercise agy-only behaviour; never reach the real `claude` fallback CLI on the host.
 # The fallback itself is covered by tests/test_llm_fallback.py with a mock claude.
-os.environ["ADSTRATICA_LLM_FALLBACK"] = "none"
+os.environ["COPILOT_LLM_FALLBACK"] = "none"
 if str(COPILOT_ROOT) not in sys.path:
     sys.path.insert(0, str(COPILOT_ROOT))
 
-from adstratica_copilot.audio import extract_pcm_payload, pcm_to_wav_bytes, rms_s16le
-from adstratica_copilot.config import SAMPLE_RATE, is_hallucination
-from adstratica_copilot.daemon import CopilotDaemonRunner
-from adstratica_copilot.token_auth import ensure_token
-from adstratica_copilot.whisper_client import WhisperServerManager
+from stellarica_copilot.audio import extract_pcm_payload, pcm_to_wav_bytes, rms_s16le
+from stellarica_copilot.config import SAMPLE_RATE, is_hallucination
+from stellarica_copilot.daemon import CopilotDaemonRunner
+from stellarica_copilot.token_auth import ensure_token
+from stellarica_copilot.whisper_client import WhisperServerManager
 
 
 def _gen_silence_pcm(duration_s: float = 0.5) -> bytes:
@@ -178,17 +178,17 @@ def _write_mock_agy_script(directory: Path, *, mode: str = "ok") -> Path:
 
 class CopilotPackageAndDaemonTests(unittest.TestCase):
     def setUp(self) -> None:
-        self._prev_agy_bin = os.environ.get("ADSTRATICA_AGY_BIN")
+        self._prev_agy_bin = os.environ.get("COPILOT_AGY_BIN")
 
     def tearDown(self) -> None:
         if self._prev_agy_bin is None:
-            os.environ.pop("ADSTRATICA_AGY_BIN", None)
+            os.environ.pop("COPILOT_AGY_BIN", None)
         else:
-            os.environ["ADSTRATICA_AGY_BIN"] = self._prev_agy_bin
+            os.environ["COPILOT_AGY_BIN"] = self._prev_agy_bin
 
     def test_stdlib_only_imports_and_isolated_import(self) -> None:
-        pkg_dir = COPILOT_ROOT / "adstratica_copilot"
-        local_mods = {"adstratica_copilot"} | {p.stem for p in pkg_dir.glob("*.py") if p.name != "__init__.py"}
+        pkg_dir = COPILOT_ROOT / "stellarica_copilot"
+        local_mods = {"stellarica_copilot"} | {p.stem for p in pkg_dir.glob("*.py") if p.name != "__init__.py"}
         stdlib = set(sys.stdlib_module_names)
         for py_file in pkg_dir.glob("*.py"):
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
@@ -207,7 +207,7 @@ class CopilotPackageAndDaemonTests(unittest.TestCase):
                 "-I",
                 "-S",
                 "-c",
-                f"import sys; sys.path.insert(0, {str(COPILOT_ROOT)!r}); import adstratica_copilot; print('OK')",
+                f"import sys; sys.path.insert(0, {str(COPILOT_ROOT)!r}); import stellarica_copilot; print('OK')",
             ],
             capture_output=True,
             text=True,
@@ -236,7 +236,7 @@ class CopilotPackageAndDaemonTests(unittest.TestCase):
             tmp_path = Path(tmp)
             tok_path = tmp_path / "token"
             mock_agy = _write_mock_agy_script(tmp_path, mode="ok")
-            os.environ["ADSTRATICA_AGY_BIN"] = str(mock_agy)
+            os.environ["COPILOT_AGY_BIN"] = str(mock_agy)
             runner = CopilotDaemonRunner(
                 host="127.0.0.1",
                 port=0,
@@ -392,7 +392,7 @@ class CopilotPackageAndDaemonTests(unittest.TestCase):
             tok_path = tmp_path / "token"
             bad_agy = tmp_path / "missing-agy"
             fail_agy = _write_mock_agy_script(tmp_path, mode="fail")
-            os.environ["ADSTRATICA_AGY_BIN"] = str(bad_agy)
+            os.environ["COPILOT_AGY_BIN"] = str(bad_agy)
 
             runner = CopilotDaemonRunner(
                 host="127.0.0.1",
@@ -454,7 +454,7 @@ class CopilotPackageAndDaemonTests(unittest.TestCase):
                     self.assertIn("error", rec_err)
 
                     # Swap to failing agy on a new session -> 502
-                    os.environ["ADSTRATICA_AGY_BIN"] = str(fail_agy)
+                    os.environ["COPILOT_AGY_BIN"] = str(fail_agy)
                     _, sess2 = _http_req(
                         f"{base}/sessions",
                         method="POST",

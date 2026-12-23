@@ -1,4 +1,4 @@
-"""Configuration constants, paths, and hallucination filters for Adstratica Copilot."""
+"""Configuration constants, paths, and hallucination filters for the copilot."""
 
 from __future__ import annotations
 
@@ -12,12 +12,11 @@ DEFAULT_WHISPER_MODEL = (
 )
 DEFAULT_AGY_BIN = Path.home() / ".local/bin/agy"
 # Fallback LLM CLI used when agy fails (quota/RESOURCE_EXHAUSTED, crash, timeout, bad output).
-# Disable with ADSTRATICA_LLM_FALLBACK=none; override binary/model with ADSTRATICA_CLAUDE_BIN /
-# ADSTRATICA_CLAUDE_MODEL.
+# Disable with COPILOT_LLM_FALLBACK=none; override binary/model with COPILOT_CLAUDE_BIN /
+# COPILOT_CLAUDE_MODEL.
 DEFAULT_CLAUDE_BIN = Path.home() / ".local/bin/claude"
-CLAUDE_FALLBACK_CWD = Path.home() / ".cache" / "adstratica-copilot" / "claude"
 # After a quota/rate-limit style agy failure, skip agy for this long (seconds) and go straight to
-# the fallback. Override with ADSTRATICA_AGY_QUOTA_COOLDOWN_S.
+# the fallback. Override with COPILOT_AGY_QUOTA_COOLDOWN_S.
 DEFAULT_AGY_QUOTA_COOLDOWN_S = 900.0
 DEFAULT_MODEL = "gemini-4-hydrogen-medium"
 DEFAULT_RECAP_MODEL = "gemini-4-neon-medium"
@@ -57,8 +56,16 @@ HALLUCINATION_RE = re.compile(
 )
 
 
+def env(name: str) -> str | None:
+    """COPILOT_<name>, or the names adstratica's units and scripts already set."""
+    for key in (f"COPILOT_{name}", f"ADSTRATICA_COPILOT_{name}", f"ADSTRATICA_{name}"):
+        if key in os.environ:
+            return os.environ[key]
+    return None
+
+
 def default_token_path() -> Path:
-    env_tok = os.environ.get("ADSTRATICA_COPILOT_TOKEN_PATH", "").strip()
+    env_tok = (env("TOKEN_PATH") or "").strip()
     if env_tok:
         return Path(env_tok).expanduser()
     xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
@@ -73,7 +80,7 @@ DEFAULT_TOKEN_PATH = Path.home() / ".config" / "ttrpg-copilot" / "token"
 def resolve_whisper_url(override: str | None = None) -> str | None:
     raw = (
         override
-        or os.environ.get("ADSTRATICA_WHISPER_URL")
+        or env("WHISPER_URL")
         or os.environ.get("WHISPER_SERVER_URL")
         or ""
     ).strip()
@@ -81,14 +88,14 @@ def resolve_whisper_url(override: str | None = None) -> str | None:
 
 
 def resolve_daemon_host(override: str | None = None) -> str:
-    raw = (override or os.environ.get("ADSTRATICA_COPILOT_HOST") or DEFAULT_DAEMON_HOST).strip()
+    raw = (override or env("HOST") or DEFAULT_DAEMON_HOST).strip()
     return raw or DEFAULT_DAEMON_HOST
 
 
 def resolve_daemon_port(override: int | None = None) -> int:
     if override is not None:
         return int(override)
-    raw = os.environ.get("ADSTRATICA_COPILOT_PORT", "").strip()
+    raw = (env("PORT") or "").strip()
     if raw:
         return int(raw)
     return DEFAULT_DAEMON_PORT
